@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="pt-PT">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nulls - Video Editor</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23111'/><circle cx='16' cy='16' r='7' fill='none' stroke='%23f5b83d' stroke-width='3'/><path d='M10 22 22 10' stroke='%23f5b83d' stroke-width='3' stroke-linecap='round'/></svg>">
+<link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/editor.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/">
+    <svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="10" fill="none" stroke="currentColor" stroke-width="3"/><path d="M8 25 24 7" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+    <span>Nulls</span><span class="sub">Video Editor</span>
+  </a>
+  <div class="crumb" id="crumb"></div>
+  <div class="spacer"></div>
+  <button class="btn ghost" id="jobsBtn" title="Tarefas em curso e concluídas">
+    <span class="spin small" id="jobsSpin" hidden></span>
+    <span id="jobsLabel">Tarefas</span>
+  </button>
+  <label class="btn primary" for="globalFile">
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v12m0-12-5 5m5-5 5 5M5 20h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    Importar
+  </label>
+  <input id="globalFile" type="file" multiple hidden>
+</header>
+
+<div class="shell">
+  <nav class="rail" id="rail" aria-label="Módulos">
+    <a href="#/" data-v="home"><svg viewBox="0 0 24 24"><path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z"/></svg><span>Início</span></a>
+    <a href="#/library" data-v="library"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="7" rx="1.5"/><rect x="14" y="4" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg><span>Biblioteca</span></a>
+    <a href="#/editor" data-v="editor"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="10" rx="1.5"/><path d="M3 19h18M8 17v4M15 17v4"/></svg><span>Editor</span></a>
+    <a href="#/autoclip" data-v="autoclip"><svg viewBox="0 0 24 24"><path d="m12 3 1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3zM18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9z"/></svg><span>Clips IA</span></a>
+    <a href="#/ai" data-v="ai"><svg viewBox="0 0 24 24"><path d="M4 20l7-7M14 4l1.5 3.5L19 9l-3.5 1.5L14 14l-1.5-3.5L9 9l3.5-1.5z"/></svg><span>Criar IA</span></a>
+    <a href="#/enhance" data-v="enhance"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg><span>Melhorar</span></a>
+    <a href="#/record" data-v="record"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5" class="fill"/></svg><span>Gravar</span></a>
+    <a href="#/convert" data-v="convert"><svg viewBox="0 0 24 24"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg><span>Converter</span></a>
+    <a href="#/disc" data-v="disc"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2.5"/></svg><span>Discos</span></a>
+    <a href="#/brands" data-v="brands"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1 0 1.5-.8 1.2-1.7-.4-1.1.3-2.3 1.5-2.3H17a4 4 0 0 0 4-4c0-5.5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1.2" class="fill"/><circle cx="11" cy="7" r="1.2" class="fill"/><circle cx="15.5" cy="8" r="1.2" class="fill"/></svg><span>Marcas</span></a>
+    <div class="rail-spacer"></div>
+    <a href="#/settings" data-v="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg><span>Definições</span></a>
+  </nav>
+  <main class="view" id="view"></main>
+  <aside class="jobs" id="jobsPanel" hidden>
+    <div class="jobs-head"><h2 class="sec">Tarefas</h2><button class="link" id="jobsClear">Limpar concluídas</button><button class="x-btn" id="jobsClose" aria-label="Fechar">×</button></div>
+    <ul class="jobs-list" id="jobsList"></ul>
+  </aside>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+<div class="modal-back" id="modalBack" hidden><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
+<div class="uploading" id="uploading" hidden>
+  <div class="card"><div class="spin"></div><div><b id="upTitle">A importar…</b><div class="bar"><i id="upBar"></i></div><small id="upSub"></small></div></div>
+</div>
+<div class="dropveil" id="dropveil" hidden><div>Larga para importar para a biblioteca</div></div>
+<script src="/js/app.js" type="module"></script>
+</body>
+</html>

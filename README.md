@@ -1,1 +1,52 @@
-# nulls
+# Nulls - Video Editor
+
+App de Mac para gravar, editar, recortar com IA, melhorar, legendar e converter vídeo. Funciona 100% no computador, sem serviços pagos de IA. A especificação completa do produto está em [docs/ESPECIFICACAO.md](docs/ESPECIFICACAO.md).
+
+## Instalar
+
+Abre `dist/Nulls-Video-Editor-<versão>-arm64.dmg` e arrasta a app para Aplicações. Precisa de um Mac com Apple Silicon e macOS 13 ou mais recente.
+
+Tudo vem dentro da app: FFmpeg, ffprobe, whisper.cpp com o modelo de voz multilingue, e o `nulls-helper` (Apple Vision + CoreText). Não precisa de Homebrew.
+
+O ComfyUI e o MiniMax H3 são opcionais e servem para gerar vídeo (e imagem, no caso do ComfyUI). O ComfyUI liga-se pelo endereço configurado em Definições, com workflows exportados em "API format" e marcadores como `{{prompt}}`. O MiniMax é pago por vídeo e envia o texto e as imagens de partida para os servidores da MiniMax.
+
+O Ollama é opcional. Se estiver a correr com um modelo instalado, o recorte por IA usa-o para escolher e justificar os momentos e para traduzir. Sem ele, o recorte usa a análise de sinais e a tradução fica indisponível.
+
+## Módulos
+
+| Módulo | O que faz |
+|---|---|
+| **Biblioteca** | Vídeo, áudio, imagens, legendas, fontes e LUTs, com importação por caminho (sem cópia). Deteção de duplicados, pastas vigiadas, proxies automáticos para formatos pesados, religação de ficheiros movidos, etiquetas e pesquisa pelo que é dito. |
+| **Editor multipista** | Pistas de vídeo, áudio e texto. Modos de mistura e máscaras livres. Corte ao fotograma, divisão, edição com deslocação dos clips seguintes, snapping, marcadores, grupos e bloqueio. Desfazer/refazer, copiar/colar, autosave e versões. Velocidade, inversão, congelamento, escala/posição/rotação/opacidade/recorte, Ken Burns, PiP e ecrã dividido. Transições, fades, correção de cor por clip, LUT, chroma key, estabilização e reenquadramento inteligente. |
+| **Transcrição e legendas** | whisper.cpp local com tempos por palavra e identificação de intervenientes. Edição pelo texto: selecionar palavras e cortar; remover muletas, silêncios e tomadas repetidas. Legendas animadas com destaque da palavra atual (5 estilos), censura por dicionário, SRT/VTT. |
+| **Clips IA** | Encontra os melhores momentos a partir da fala, do volume, das mudanças de cena e do movimento. Aceita um pedido em linguagem natural e ordena os momentos com justificação, gancho e CTA. Cria projetos 9:16, 1:1, 4:5 ou 16:9 já reenquadrados e legendados. |
+| **Reenquadramento** | Câmara virtual que segue o rosto ou o objeto em destaque (Apple Vision), com zona morta, suavização, cortes de cena e ajuste manual. |
+| **Gravar** | Ecrã, janela ou região, webcam (ou placa de captura/VHS), microfone e áudio do sistema, cada um em pista separada. Contagem decrescente, pausa, agendamento, atalho global ⌘⇧R, desenho em direto, capturas de ecrã e destaque de cliques e atalhos. |
+| **Melhorar** | Análise automática e correção de luz, cor, ruído e nitidez. Upscale até 4K e áudio normalizado para TV/redes. |
+| **Converter** | Presets por canal e dispositivo, compressão para um tamanho alvo, remux sem perdas, extração de áudio, GIF e fotogramas, união sem recodificação quando compatível, escolha de faixa de áudio. |
+| **Criar com IA** | Geração de vídeo com ComfyUI (local/rede, workflows próprios) ou MiniMax H3 (nuvem, pago, chave no Porta-chaves); vídeo a partir de texto (guião, narração, cenas e legendas), geração de imagem (com gerador local disponível), descrição visual da biblioteca e pesquisa semântica de B-roll, locução, tradução, dobragem e remoção de fundo. |
+| **Discos** | DVD-Video, CD de áudio e discos de dados (CD/DVD/Blu-ray) em ISO ou gravados no gravador do Mac; importação de discos sem proteção. |
+| **Equipa** | Contas, papéis, espaços e subequipas, acesso pela rede local, estados de revisão e links de revisão revogáveis. |
+| **Marcas** | Logótipo, cores, intro/final, música, estilo de legendas e vocabulário para a transcrição. Aplicação a um projeto ou a vários. |
+| **Exportação** | Presets master, redes (−14 LUFS), TV (ProRes, −23 LUFS), HEVC e leve. Capa e SRT automáticos, exportação em lote, XML para Premiere/Resolve e pacote com os ficheiros originais. |
+| **Automação** | API HTTP local, linha de comandos (`node bin/nulls.mjs help`), webhooks, registo de atividade e restauro de versões. |
+
+## Desenvolvimento
+
+```bash
+npm install          # Electron + electron-builder
+npm start            # versão web em http://localhost:4420
+npm run app          # app desktop em modo de desenvolvimento
+npm run vendor       # compila o nulls-helper e embute ffmpeg/whisper em vendor/
+npm run dist         # vendor + DMG em dist/
+```
+
+O modelo de voz fica em `vendor/models/` (ggml-small-q5_1, descarregado do repositório oficial do whisper.cpp).
+
+## Notas técnicas
+
+- O FFmpeg do Homebrew não tem drawtext/libass. Os títulos e legendas são desenhados em PNG pelo `nulls-helper` (CoreText) e compostos com `overlay`/`concat`.
+- A pesquisa de discos montados corre em processos separados com limite de tempo: um volume que não responde bloquearia o servidor.
+- `colorbalance` com `pl=1` corrompe a cor quando há pixels no limite, por isso não é usado.
+- O FFmpeg 9 não aceita `-filter_complex_script`. Usa-se a sintaxe `-/filter_complex <ficheiro>`.
+- Alguns modelos do Ollama não suportam JSON estruturado. O cliente tenta o modo estruturado e, se falhar, recorre ao texto livre.

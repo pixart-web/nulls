@@ -1,0 +1,68 @@
+{
+  "name": "nulls-video-editor",
+  "productName": "Nulls - Video Editor",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Nulls - Video Editor: editor multipista, clips com IA, grava\u00e7\u00e3o, legendas e melhoria de v\u00eddeo, 100% local",
+  "main": "desktop/main.mjs",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "app": "electron .",
+    "dist": "npm run vendor && electron-builder --mac dmg --arm64",
+    "vendor": "swiftc -O -target arm64-apple-macos13 native/nulls-helper.swift -o vendor/bin/nulls-helper && node scripts/vendor.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "build": {
+    "appId": "net.nulls.videoeditor",
+    "productName": "Nulls - Video Editor",
+    "artifactName": "Nulls-Video-Editor-${version}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "server.js",
+      "lib/**",
+      "public/**",
+      "desktop/**",
+      "bin/**",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.video",
+      "target": [
+        "dmg"
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "icon": "build/icon.png",
+      "extendInfo": {
+        "NSCameraUsageDescription": "O Nulls usa a c\u00e2mara para gravar v\u00eddeo da webcam ou de placas de captura.",
+        "NSMicrophoneUsageDescription": "O Nulls usa o microfone para gravar voz e locu\u00e7\u00f5es.",
+        "NSScreenCaptureUsageDescription": "O Nulls grava o ecr\u00e3 quando usas o m\u00f3dulo Gravar."
+      },
+      "minimumSystemVersion": "13.0"
+    },
+    "dmg": {
+      "title": "Nulls - Video Editor"
+    },
+    "extraResources": [
+      {
+        "from": "vendor",
+        "to": "vendor",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "asarUnpack": []
+  },
+  "devDependencies": {
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
+  }
+}

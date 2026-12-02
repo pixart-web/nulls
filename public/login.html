@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="pt-PT"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Entrar no Nulls</title>
+<link rel="stylesheet" href="/styles.css"></head>
+<body style="display:grid;place-items:center;min-height:100%;overflow:auto">
+<form class="panel-box" id="f" style="width:min(380px,calc(100vw - 32px));gap:14px">
+  <div class="brand" style="font-size:17px"><svg width="22" height="22" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="10" fill="none" stroke="currentColor" stroke-width="3"/><path d="M8 25 24 7" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg><span>Nulls</span><span class="sub">Video Editor</span></div>
+  <p class="muted" style="margin:0">Entra com a conta que o administrador da equipa criou para ti.</p>
+  <label class="field"><span>Email</span><input type="text" id="email" autocomplete="username" required></label>
+  <label class="field"><span>Palavra-passe</span><input type="password" id="pw" autocomplete="current-password" required style="background:var(--bg-3);border:1px solid var(--line-2);border-radius:8px;padding:7px 10px"></label>
+  <button class="btn primary lg block">Entrar</button>
+  <p id="err" style="color:var(--bad);margin:0" hidden></p>
+</form>
+<script src="/js/login.js" type="module"></script></body></html>

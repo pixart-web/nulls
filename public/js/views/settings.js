@@ -13,7 +13,10 @@ export async function mount(el) {
         <dt>Transcrição</dt><dd>${st.whisper ? `<span class="pill ok">whisper.cpp · ${esc(st.whisperModel)}</span>` : '<span class="pill bad">modelo em falta</span>'}</dd>
         <dt>Visão (rostos, texto, fundo)</dt><dd>${st.helper ? '<span class="pill ok">nulls-helper (Apple Vision + CoreText)</span>' : '<span class="pill bad">em falta</span>'}</dd>
         <dt>IA de linguagem</dt><dd>${llm.model ? `<span class="pill ok">Ollama · ${esc(llm.model)}</span>` : '<span class="pill">Ollama não está ativo — o recorte usa só a análise de sinais e a tradução fica indisponível</span>'}</dd>
+        <dt>Voz de estúdio</dt><dd>${st.voiceModel ? '<span class="pill ok">RNNoise embutido</span>' : '<span class="pill">modelo em falta — usa redução de ruído simples</span>'}</dd>
         <dt>Dados</dt><dd>${esc(st.dataDir)}</dd></dl></div>
+      <div class="panel-box" id="upd"></div>
+      <div class="panel-box" id="bak"></div>
       <div class="panel-box"><h2 class="sec">Pastas vigiadas</h2><p class="hint" style="margin:0">Ficheiros novos nestas pastas entram sozinhos na biblioteca (ligados, sem cópia), a cada 15 segundos.</p>
         <div id="watch" style="display:grid;gap:6px">${(s.watch || []).map((w, i) => `<div class="row"><code style="flex:1">${esc(w)}</code><button class="btn sm" data-rm="${i}">Remover</button></div>`).join('') || '<span class="muted">Nenhuma.</span>'}</div>
         <div class="row"><input type="text" id="newWatch" placeholder="/Users/…/Vídeos/Entrada"><button class="btn" id="pickW">${window.nulls?.pickFolder ? 'Escolher…' : 'Adicionar'}</button></div></div>
@@ -36,7 +39,7 @@ export async function mount(el) {
   $('#hook', el).onchange = e => save({ webhook: e.target.value.trim() });
   $('#pickW', el).onclick = async () => { let p = $('#newWatch', el).value.trim(); if (!p && window.nulls?.pickFolder) p = await window.nulls.pickFolder(); if (!p) return; await save({ watch: [...(s.watch || []), p] }); mount(el); };
   $('#watch', el).onclick = async e => { const b = e.target.closest('[data-rm]'); if (!b) return; const w = [...s.watch]; w.splice(Number(b.dataset.rm), 1); await save({ watch: w }); mount(el); };
-  renderTeam($('#team', el)); renderVideoGen($('#vgen', el));
+  renderTeam($('#team', el)); renderVideoGen($('#vgen', el)); renderUpdates($('#upd', el)); renderBackups($('#bak', el));
   void store;
 }
 
@@ -85,10 +88,10 @@ async function renderVideoGen(box) {
     <h3 class="sec" style="margin-top:4px">ComfyUI</h3>
     <div class="row"><input type="url" id="cu" value="${esc(vg.comfy.url)}" placeholder="http://127.0.0.1:8188"><button class="btn" id="cuSave">Ligar</button></div>
     <div style="font-size:12.5px">${vg.comfy.reachable ? `<span class="pill ok">Ligado</span> ${esc(vg.comfy.version ? 'ComfyUI ' + vg.comfy.version : '')} ${esc(vg.comfy.device || '')} · ${vg.comfy.checkpoints.length} checkpoint(s)` : '<span class="pill">Sem ligação</span> <span class="muted">Abre o ComfyUI (neste Mac ou num PC da rede com <code>--listen</code>) e carrega em Ligar.</span>'}</div>
-    <div style="display:grid;gap:6px">${vg.workflows.map(w => `<div class="row" style="font-size:12.5px"><span class="pill">${w.kind === 'video' ? 'Vídeo' : 'Imagem'}</span><b style="flex:1">${esc(w.name)}</b><span class="muted">${w.placeholders.length ? w.placeholders.join(' ') : w.autoPrompt ? 'texto automático' : ''}</span>${w.id === 'default-image' ? '' : `<button class="btn sm danger" data-wfdel="${w.id}">Remover</button>`}</div>`).join('')}</div>
+    <div style="display:grid;gap:6px">${vg.workflows.map(w => `<div class="row" style="font-size:12.5px"><span class="pill">${{ video: 'Vídeo', image: 'Imagem', audio: 'Som', v2v: 'Vídeo → vídeo' }[w.kind] || w.kind}</span><b style="flex:1">${esc(w.name)}</b><span class="muted">${w.placeholders.length ? w.placeholders.join(' ') : w.autoPrompt ? 'texto automático' : ''}</span>${w.id === 'default-image' ? '' : `<button class="btn sm danger" data-wfdel="${w.id}">Remover</button>`}</div>`).join('')}</div>
     <details><summary class="muted" style="cursor:pointer">Importar um workflow do ComfyUI</summary><div style="display:grid;gap:8px;margin-top:8px">
-      <p class="hint" style="margin:0">No ComfyUI, monta o workflow (por exemplo Wan, LTX-Video ou Hunyuan para vídeo) e usa <b>Workflow → Export (API)</b>. Nos campos que o Nulls deve preencher escreve <code>{{prompt}}</code>, <code>{{negative}}</code>, <code>{{width}}</code>, <code>{{height}}</code>, <code>{{frames}}</code>, <code>{{fps}}</code>, <code>{{seed}}</code> ou <code>{{image}}</code> (imagem de partida). Sem marcadores, o texto vai para o primeiro nó CLIPTextEncode.</p>
-      <div class="grid2"><input type="text" id="wfName" placeholder="Nome (ex.: Wan 2.2 texto→vídeo)"><select id="wfKind"><option value="video">Workflow de vídeo</option><option value="image">Workflow de imagem</option></select></div>
+      <p class="hint" style="margin:0">No ComfyUI, monta o workflow (por exemplo Wan, LTX-Video ou Hunyuan para vídeo) e usa <b>Workflow → Export (API)</b>. Nos campos que o Nulls deve preencher escreve <code>{{prompt}}</code>, <code>{{negative}}</code>, <code>{{width}}</code>, <code>{{height}}</code>, <code>{{frames}}</code>, <code>{{fps}}</code>, <code>{{seed}}</code> <code>{{image}}</code> (imagem de partida) ou <code>{{video}}</code> (vídeo de entrada, para workflows "vídeo → vídeo", por exemplo correção do olhar com LivePortrait). Workflows de som (por exemplo Stable Audio Open) geram efeitos sonoros a partir de texto. Sem marcadores, o texto vai para o primeiro nó CLIPTextEncode.</p>
+      <div class="grid2"><input type="text" id="wfName" placeholder="Nome (ex.: Wan 2.2 texto→vídeo)"><select id="wfKind"><option value="video">Workflow de vídeo</option><option value="image">Workflow de imagem</option><option value="v2v">Vídeo → vídeo (ex.: correção do olhar)</option><option value="audio">Som (efeitos sonoros)</option></select></div>
       <textarea id="wfJson" rows="5" placeholder="Cola aqui o JSON exportado (API format)…"></textarea>
       <div class="row"><input type="file" id="wfFile" accept=".json,application/json"><span class="spacer"></span><button class="btn" id="wfAdd">Importar</button></div></div></details>
     <h3 class="sec" style="margin-top:8px">MiniMax H3 (Hailuo 03)</h3>
@@ -101,4 +104,34 @@ async function renderVideoGen(box) {
   box.querySelector('#mmSave')?.addEventListener('click', async () => { try { await api('/api/videogen/minimax-key', { method: 'PUT', body: { key: box.querySelector('#mmKey').value } }); toast('Chave guardada no Porta-chaves'); re(); } catch (e) { toast(e.message, true); } });
   box.querySelector('#mmDel')?.addEventListener('click', async () => { if (await confirmDlg('Remover a chave da MiniMax?', 'Deixas de poder gerar vídeos com a MiniMax até guardares outra.', 'Remover', true)) { await api('/api/videogen/minimax-key', { method: 'PUT', body: { key: '' } }); re(); } });
   box.onclick = async e => { const d = e.target.dataset.wfdel; if (d) { await api(`/api/videogen/workflows/${d}`, { method: 'DELETE' }); re(); } };
+}
+
+// ---------- atualizações ----------
+async function renderUpdates(box, force) {
+  box.innerHTML = `<h2 class="sec">Atualizações</h2><span class="muted">A verificar…</span>`;
+  const u = await api(`/api/update${force ? '?force=1' : ''}`).catch(e => ({ error: e.message }));
+  box.innerHTML = `<h2 class="sec">Atualizações</h2>
+    <div class="row"><div style="flex:1;font-size:13px">${u.error ? `<span class="muted">${esc(u.error)}</span>`
+      : u.available ? `<b>Nova versão ${esc(u.latest)}</b> disponível (tens a ${esc(u.current)}).`
+      : u.latest ? `Tens a versão mais recente (${esc(u.current)}).` : `<span class="muted">${esc(u.note || 'Sem informação.')}</span>`}</div>
+      <button class="btn sm" id="updCheck">Verificar agora</button>${u.available ? `<a class="btn sm primary" href="${esc(u.dmg?.url || u.page)}" target="_blank" rel="noopener">${u.dmg ? `Descarregar (${Math.round(u.dmg.size / 1048576)} MB)` : 'Ver versão'}</a>` : ''}</div>
+    ${u.available && u.notes ? `<details><summary class="muted" style="cursor:pointer">O que mudou</summary><pre style="white-space:pre-wrap;font-size:12px;margin:8px 0 0">${esc(u.notes)}</pre></details>` : ''}
+    <p class="hint" style="margin:0">As versões são publicadas no GitHub (pixart-web/nulls). Ao descarregar, abre o DMG e arrasta a app para Aplicações; os teus projetos e a biblioteca ficam como estão.</p>`;
+  $('#updCheck', box).onclick = () => renderUpdates(box, true);
+}
+
+// ---------- cópias de segurança ----------
+async function renderBackups(box) {
+  const list = await api('/api/backups').catch(() => []);
+  const KIND = { auto: 'Automática', manual: 'Manual', pre: 'Antes de restaurar' };
+  box.innerHTML = `<h2 class="sec">Cópias de segurança</h2>
+    <p class="hint" style="margin:0">Uma cópia por dia, automática, da biblioteca (lista de ficheiros, transcrições, marcas, contas) e de todos os projetos. Guardam-se 14 dias. Os ficheiros de vídeo não são copiados: ficam onde estão.</p>
+    <div style="max-height:240px;overflow:auto"><table class="list"><tbody>${list.map(b => `<tr><td style="white-space:nowrap">${new Date(b.createdAt).toLocaleString('pt-PT')}</td><td>${KIND[b.kind] || b.kind}</td><td class="muted">${b.projects} projetos · ${Math.max(1, Math.round(b.size / 1024))} KB</td><td style="text-align:right"><button class="btn sm" data-restore="${esc(b.name)}">Restaurar</button></td></tr>`).join('') || '<tr><td class="muted">Ainda não há cópias (a primeira é feita uns segundos depois de abrir a app).</td></tr>'}</tbody></table></div>
+    <div class="row"><button class="btn" id="bakNow">Fazer cópia agora</button></div>`;
+  $('#bakNow', box).onclick = async () => { await api('/api/backups', { method: 'POST' }); toast('Cópia criada'); renderBackups(box); };
+  box.onclick = async e => {
+    const b = e.target.closest('[data-restore]'); if (!b) return;
+    if (!await confirmDlg('Restaurar esta cópia?', 'A biblioteca e os projetos voltam ao estado dessa altura. Antes disso, o estado atual é guardado numa cópia "Antes de restaurar", para poderes voltar atrás.', 'Restaurar', true)) return;
+    try { await api(`/api/backups/${encodeURIComponent(b.dataset.restore)}/restore`, { method: 'POST' }); toast('Cópia restaurada'); setTimeout(() => location.reload(), 600); } catch (err) { toast(err.message, true); }
+  };
 }

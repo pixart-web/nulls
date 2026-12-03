@@ -61,15 +61,23 @@ export async function mount(el) {
       <button class="btn sm" data-a="convert">Converter</button>
       ${items.every(a => a.info?.audio) ? '<button class="btn sm" data-a="transcribe">Transcrever</button>' : ''}
       ${items.length > 1 && items.every(a => a.kind === 'video') ? '<button class="btn sm" data-a="join">Unir num ficheiro</button>' : ''}
+      ${items.filter(a => a.kind === 'video').length >= 2 && items.some(a => a.info?.audio) && items.every(a => ['video', 'audio'].includes(a.kind)) ? '<button class="btn sm primary" data-a="multicam" title="Sincroniza os ângulos pelo som e cria um projeto multicâmara">Multicâmara</button>' : ''}
       <button class="btn sm danger" data-a="delete">Remover</button>
       <button class="btn sm ghost" data-a="clear">Limpar seleção</button>`;
   }
   $('#selbar', el).addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
     const ids = [...sel];
+    const items0 = () => ids.map(id => store.assets.find(x => x.id === id)).filter(Boolean);
     if (a === 'clear') { sel.clear(); render(); }
     if (a === 'project') newProjectDialog(ids);
     if (a === 'convert') location.hash = `#/convert/${ids.join(',')}`;
+    if (a === 'multicam') {
+      const audios = items0().filter(x => x.info?.audio);
+      const audioId = audios.length > 1 ? await modal({ title: 'Multicâmara', width: 460, body: `<p class="muted" style="margin-top:0">Os ângulos são alinhados pelo som. Qual é o som principal (o que fica no vídeo final)?</p><select id="mcAud">${audios.map(x => `<option value="${x.id}" ${x.kind === 'audio' ? 'selected' : ''}>${esc(x.name)}${x.kind === 'audio' ? ' (gravador)' : ''}</option>`).join('')}</select>`, actions: [{ label: 'Cancelar', value: null }, { label: 'Criar', primary: true, onClick: m => m.querySelector('#mcAud').value }] }) : audios[0]?.id;
+      if (!audioId) return;
+      try { await api('/api/multicam', { method: 'POST', body: { assetIds: ids, audioId } }); kickJobs(); toast('A sincronizar os ângulos — o projeto abre quando terminar'); sel.clear(); render(); } catch (err) { toast(err.message, true); }
+    }
     if (a === 'join') { await api('/api/join', { method: 'POST', body: { assetIds: ids } }); kickJobs(); toast('A unir — vê o progresso em Tarefas'); }
     if (a === 'transcribe') { const lang = await pickLang(); if (!lang) return; for (const id of ids) await api(`/api/assets/${id}/transcribe`, { method: 'POST', body: { lang } }).catch(err => toast(err.message, true)); kickJobs(); toast(`${ids.length} transcrição(ões) em fila`); }
     if (a === 'delete' && await confirmDlg('Remover da biblioteca?', `${ids.length} ficheiro(s). Os ficheiros ligados (no teu disco) não são apagados; os importados por cópia são.`, 'Remover', true)) {

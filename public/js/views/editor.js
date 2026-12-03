@@ -1,7 +1,9 @@
 // Editor multipista do Nulls
-import { $, $$, api, esc, fmtT, fmtTC, toast, store, loadAssets, loadProjects, loadBrands, assetById, on, modal, confirmDlg, h, waveSVG, getWave, uid, clamp, kickJobs, uploadFiles, KIND_LABEL } from '../core.js';
+import { $, $$, api, esc, fmtT, fmtTC, toast, store, loadAssets, loadProjects, loadBrands, assetById, on, modal, confirmDlg, promptDlg, h, waveSVG, getWave, uid, clamp, kickJobs, uploadFiles, KIND_LABEL } from '../core.js';
 import { cameraPath } from '../shared/camera.js';
 import { newProjectDialog, STATUS_LABEL } from './home.js';
+import { rebuildProgram, addCut, autoCuts } from '../shared/multicam.js';
+import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
 // ---------- utilitários do modelo ----------
 const len = c => (c.out - c.in) / (c.speed || 1);
@@ -51,11 +53,13 @@ let P = null, sel = new Set(), playhead = 0, playing = false, zoom = 60, undo = 
 let el = null, saveT = null, rafId = null, playStart = 0, playFrom = 0, dirty = false, leftTab = 'media', clipboard = null;
 const transcripts = new Map(), tracks = new Map();
 const media = new Map(); // clip.id → elemento <video>/<img>/<audio>
+let scopeMode = null, scopeT = null, pv = { on: false, url: null, key: null, stale: true, job: null, rev: 0, reqRev: 0 }, objTrackCache = new Map();
+const ANIMS = [['fade', 'Animação: aparecer'], ['pop', 'Animação: saltar'], ['slide', 'Animação: subir'], ['slideL', 'Animação: entrar da esquerda'], ['slideR', 'Animação: entrar da direita'], ['drop', 'Animação: cair de cima'], ['roll', 'Animação: créditos (a subir)'], ['none', 'Sem animação']];
 
 export async function mount(root, [pid]) {
   if (!pid) return mountPicker(root);
   try { P = await api(`/api/projects/${pid}`); } catch { root.innerHTML = '<div class="page"><div class="empty-state"><h3>Projeto não encontrado</h3><p><a class="link" href="#/">Voltar aos projetos</a></p></div></div>'; return; }
-  sel = new Set(); playhead = 0; playing = false; undo = []; redo = []; media.clear(); dirty = false;
+  sel = new Set(); playhead = 0; playing = false; undo = []; redo = []; media.clear(); dirty = false; pv = { on: false, url: null, key: null, stale: true, job: null, rev: 0, reqRev: 0 }; scopeMode = null;
   el = root;
   zoom = clamp(900 / Math.max(10, duration()), 8, 200);
   document.body.classList.add('drop-local');
@@ -65,7 +69,11 @@ export async function mount(root, [pid]) {
   await Promise.all([loadBrands().catch(() => { }), preloadTranscripts(), preloadTracks()]);
   renderAll();
   const offA = on('assets', () => { renderLeft(); renderTimeline(); });
-  const offJ = on('job:finished', async j => { if (['transcribe', 'track'].includes(j.type)) { await preloadTranscripts(true); await preloadTracks(true); renderAll(); } });
+  const offJ = on('job:finished', async j => {
+    if (['transcribe', 'track', 'diarize'].includes(j.type)) { await preloadTranscripts(true); await preloadTracks(true); renderAll(); }
+    if (j.type === 'objtrack') { await loadAssets(); renderAll(); if (j.status === 'done') toast(j.result?.lost ? `Objeto seguido até ${fmtT(j.result.until, 1)} (perdeu-o depois)` : 'Objeto seguido — escolhe "Desfocar" ou prende-lhe um texto'); else if (j.status === 'failed') toast(j.error, true); }
+    if (j.type === 'previewrender' && j.id === pv.job) { pv.job = null; if (j.status === 'done') { pv.url = j.result.url; pv.key = j.result.key; pv.stale = pv.rev !== pv.reqRev; $('#smoothBtn', el)?.classList.remove('busy'); if (!pv.stale) toast('Reprodução fluida pronta'); } else if (j.status === 'failed') toast(j.error, true); }
+  });
   window.addEventListener('resize', fitStage);
   const beforeUnload = e => { if (dirty) { e.preventDefault(); e.returnValue = ''; } };
   window.addEventListener('beforeunload', beforeUnload);
@@ -92,14 +100,16 @@ const vertical = () => P.height > P.width;
 function mutate(fn, { render = true } = {}) {
   undo.push(JSON.stringify(P)); if (undo.length > 150) undo.shift(); redo = [];
   fn();
-  dirty = true; scheduleSave();
+  dirty = true; scheduleSave(); pv.stale = true; pv.rev = (pv.rev || 0) + 1;
   if (render) renderAll();
+  queueScope();
 }
 function doUndo() { if (!undo.length) return; redo.push(JSON.stringify(P)); P = JSON.parse(undo.pop()); dirty = true; scheduleSave(); renderAll(); }
 function doRedo() { if (!redo.length) return; undo.push(JSON.stringify(P)); P = JSON.parse(redo.pop()); dirty = true; scheduleSave(); renderAll(); }
 function scheduleSave() { $('.savestate', el).textContent = 'Por guardar…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 900); }
 async function saveNow() {
   clearTimeout(saveT); if (!P) return;
+  refreshFollowers();
   try { await api(`/api/projects/${P.id}`, { method: 'PUT', body: P }); dirty = false; if (el) $('.savestate', el).textContent = 'Guardado'; }
   catch (e) { if (el) $('.savestate', el).textContent = 'Erro ao guardar'; toast(e.message, true); }
 }
@@ -123,15 +133,17 @@ function layout() {
   </div>
   <div class="ed-main">
     <aside class="ed-left">
-      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['trans', 'Transições'], ['captions', 'Legendas'], ['script', 'Transcrição']].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="ed-pane" id="lpane"></div>
     </aside>
     <section class="ed-center">
-      <div class="stage-wrap" id="stageWrap"><div class="stage" id="stage"></div></div>
+      <div class="stage-wrap" id="stageWrap"><div class="stage" id="stage"></div><div class="scopes" id="scopes" hidden></div></div>
       <div class="transport">
         <button class="play" id="playBtn" title="Reproduzir (espaço)"><svg viewBox="0 0 24 24" id="playIcon"><path d="M7 4v16l13-8z"/></svg></button>
         <span class="tc" id="tc">0:00:00 / 0:00</span>
         <span class="spacer"></span>
+        <button class="btn sm ghost ${pv.on ? 'on' : ''}" id="smoothBtn" title="Renderiza a linha de tempo em segundo plano (codificação por hardware) e reproduz o resultado final, sem saltos">Reprodução fluida</button>
+        <button class="btn sm ghost ${scopeMode ? 'on' : ''}" id="scopeBtn" title="Forma de onda, parada RGB, vectorscópio e histograma">Medidores</button>
         <button class="icon-btn ${showSafe ? 'on' : ''}" id="safeBtn" title="Margens de segurança">${ICON.safe}</button>
         <button class="btn sm" id="exactBtn" title="Renderiza este fotograma exatamente como na exportação (cor, chroma, legendas finais)">Fotograma exato</button>
       </div>
@@ -171,6 +183,8 @@ function bindTop() {
   $('#undoBtn', el).onclick = doUndo; $('#redoBtn', el).onclick = doRedo;
   $('#playBtn', el).onclick = togglePlay;
   $('#exactBtn', el).onclick = exactFrame;
+  $('#smoothBtn', el).onclick = toggleSmooth;
+  $('#scopeBtn', el).onclick = () => { scopeMode = scopeMode ? null : 'wave'; $('#scopeBtn', el).classList.toggle('on', !!scopeMode); renderScopes(); };
   $('#safeBtn', el).onclick = e => { showSafe = !showSafe; e.currentTarget.classList.toggle('on', showSafe); renderStage(); };
   $('#exportBtn', el).onclick = exportDialog;
   $('#moreExport', el).onclick = moreExports;
@@ -201,6 +215,29 @@ function renderLeft() {
   } else if (leftTab === 'text') {
     pane.innerHTML = `<div class="preset-list">${TEXT_PRESETS.map((p, i) => `<button data-i="${i}"><b>${esc(p.name)}</b><small>${esc(p.sub)}</small></button>`).join('')}</div><p class="hint">Inseridos no cursor, na pista de texto. Edita o texto e o estilo no inspetor à direita.</p>`;
     pane.onclick = e => { const b = e.target.closest('[data-i]'); if (!b) return; const pr = TEXT_PRESETS[b.dataset.i]; addText({ ...structuredClone(pr), start: playhead }); };
+  } else if (leftTab === 'gfx') {
+    const brand = store.brands.find(b => b.id === P.brandId);
+    const T = motionTemplates(brand, vertical());
+    pane.innerHTML = `<p class="muted" style="margin-top:0">Gráficos animados${brand ? ` com as cores de <b>${esc(brand.name)}</b>` : ''}. Entram no cursor, agrupados; edita o texto de cada parte no inspetor.</p>
+      <div class="preset-list">${T.map(t => `<button data-g="${t.id}"><b>${esc(t.name)}</b><small>${esc(t.sub)}</small></button>`).join('')}</div>
+      ${brand ? '' : '<p class="hint">Escolhe uma marca no inspetor do projeto para usar as tuas cores e fonte.</p>'}`;
+    pane.onclick = e => { const b = e.target.closest('[data-g]'); if (b) addTemplate(T.find(t => t.id === b.dataset.g)); };
+  } else if (leftTab === 'sfx') {
+    pane.innerHTML = '<p class="muted">A carregar…</p>';
+    api('/api/sfx').then(list => {
+      const cats = [...new Set(list.map(x => x.cat))];
+      pane.innerHTML = `${cats.map(c => `<span class="sec">${esc(c)}</span><div class="sfx-list">${list.filter(x => x.cat === c).map(x => `<div class="sfx-row"><button class="icon-btn" data-play="${x.id}" title="Ouvir" aria-label="Ouvir ${esc(x.name)}"><svg viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg></button><span>${esc(x.name)}</span><small>${x.dur}s</small><button class="btn sm" data-ins="${x.id}">Inserir</button></div>`).join('')}</div>`).join('')}
+        <p class="hint">Sons sintetizados no próprio computador, sem licenças. Para efeitos gerados por IA, usa um workflow de áudio do ComfyUI em Criar com IA.</p>`;
+    });
+    pane.onclick = async e => {
+      const pl = e.target.closest('[data-play]'); if (pl) { const au = new Audio(`/api/sfx/${pl.dataset.play}/audio`); au.play(); return; }
+      const ins = e.target.closest('[data-ins]'); if (!ins) return;
+      ins.disabled = true;
+      try { const a = await api(`/api/sfx/${ins.dataset.ins}/import`, { method: 'POST' }); await loadAssets(); insertSfx(a.id); } catch (err) { toast(err.message, true); }
+      ins.disabled = false;
+    };
+  } else if (leftTab === 'mcam' && P.multicam) {
+    renderMulticam(pane);
   } else if (leftTab === 'trans') {
     const c = selectedClip();
     pane.innerHTML = `<p class="muted" style="margin-top:0">${c && c.t.kind === 'video' ? 'Aplica uma transição à entrada do clip selecionado:' : 'Seleciona um clip de vídeo na linha de tempo e escolhe a transição de entrada.'}</p>
@@ -380,7 +417,9 @@ function renderInspector() {
     ${!isImg ? `<section><span class="sec">Velocidade</span>
       <div class="seg small" id="spd">${[0.25, 0.5, 1, 1.5, 2, 4].map(v => `<button data-v="${v}" class="${(c.speed || 1) === v ? 'on' : ''}">${v}×</button>`).join('')}</div>
       <label class="check"><input type="checkbox" id="rev" ${c.reverse ? 'checked' : ''}> Reprodução inversa</label>
-      ${!isAud ? `<label class="check"><input type="checkbox" id="frz" ${c.freeze ? 'checked' : ''}> Congelar imagem (fotograma fixo)</label>` : ''}</section>` : ''}
+      ${!isAud ? `<label class="check"><input type="checkbox" id="frz" ${c.freeze ? 'checked' : ''}> Congelar imagem (fotograma fixo)</label>` : ''}
+      ${!isAud && ((c.speed || 1) < 1 || (a?.info?.fps || 99) < P.fps - 0.5) ? `<label class="check"><input type="checkbox" id="smooth" ${c.smooth ? 'checked' : ''}> Movimento suave (cria fotogramas intermédios)</label><span class="hint">Interpolação de movimento na exportação: câmara lenta sem saltos${(a?.info?.fps || 99) < P.fps - 0.5 ? ` e ${Math.round(a.info.fps)} → ${P.fps} fps` : ''}. Torna a exportação mais lenta.</span>` : ''}</section>` : ''}
+    ${t.multicam && P.multicam ? `<section><span class="sec">Multicâmara</span><div class="seg small" id="mcang">${P.multicam.angles.map((g, k) => `<button data-v="${k}" class="${c.mcAngle === k ? 'on' : ''}">${k + 1}. ${esc(g.name)}</button>`).join('')}</div><span class="hint">Muda o ângulo deste plano. Teclas 1–${P.multicam.angles.length} cortam no cursor.</span></section>` : ''}
     ${!isAud ? `<section><span class="sec">Enquadramento</span>
       <div class="seg small" id="fit"><button data-v="fill" class="${c.fit !== 'fit' ? 'on' : ''}">Preencher</button><button data-v="fit" class="${c.fit === 'fit' ? 'on' : ''}">Mostrar tudo</button></div>
       ${srow('Escala', 'sc', 0.05, 3, 0.01, tr.scale ?? 1)}${srow('Posição X', 'px', -1, 1, 0.01, tr.x || 0)}${srow('Posição Y', 'py', -1, 1, 0.01, tr.y || 0)}
@@ -398,6 +437,14 @@ function renderInspector() {
       ${c.mask?.shape === 'path' ? `<button class="btn sm" data-x="drawMask">${c.mask.points?.length ? 'Redesenhar forma' : 'Desenhar forma no visor'}</button>` : ''}
       ${c.mask?.shape ? `${srow('Suavizar borda', 'mf', 0, 0.15, 0.005, c.mask.feather || 0)}<label class="check"><input type="checkbox" id="minv" ${c.mask.invert ? 'checked' : ''}> Inverter (mostra o exterior)</label>` : ''}
     </section>
+    ${a?.kind === 'video' ? `<section><span class="sec">Privacidade e seguimento</span>
+      <label class="check"><input type="checkbox" id="bfaces" ${c.blur?.faces ? 'checked' : ''}> Desfocar rostos automaticamente</label>
+      ${c.blur?.faces && !a.hasTrack ? `<div class="panel-box"><span>Falta analisar os rostos deste vídeo.</span><button class="btn sm primary" data-x="track">Analisar</button></div>` : ''}
+      ${(a.objTracks || []).map(o => `<div class="row"><label class="check" style="flex:1"><input type="checkbox" data-bobj="${o.id}" ${c.blur?.objects?.includes(o.id) ? 'checked' : ''}> Desfocar «${esc(o.name)}» <small class="muted">${fmtT(o.t0, 1)}–${fmtT(o.t1, 1)}</small></label><button class="x-btn" data-delobj="${o.id}" aria-label="Apagar seguimento">×</button></div>`).join('')}
+      <button class="btn sm" data-x="trackObj">Seguir um objeto…</button>
+      <span class="hint">Pára no fotograma certo e desenha uma caixa à volta do objeto. O Nulls segue-o com o Apple Vision; depois podes desfocá-lo ou prender-lhe um texto ou imagem.</span>
+    </section>` : ''}
+    ${!isAud ? followSection(c) : ''}
     ${P.width / P.height !== (a?.info?.displayWidth / a?.info?.height) && !isImg ? `<section><span class="sec">Reenquadramento inteligente</span>
       <div class="seg small" id="rfm">${[['auto', 'Seguir'], ['center', 'Centro'], ['off', 'Desligado']].map(([v, l]) => `<button data-v="${v}" class="${(c.reframe?.mode || 'off') === v ? 'on' : ''}">${l}</button>`).join('')}</div>
       ${c.reframe?.mode === 'auto' ? `<div class="seg small" id="rfp"><button data-v="face" class="${c.reframe?.prefer !== 'object' ? 'on' : ''}">Rosto / orador</button><button data-v="object" class="${c.reframe?.prefer === 'object' ? 'on' : ''}">Objeto em destaque</button></div>
@@ -419,10 +466,16 @@ function renderInspector() {
     ${(a?.info?.audio || isAud) ? `<section><span class="sec">Áudio</span>
       ${srow('Volume', 'vol', 0, 2, 0.01, c.volume ?? 1, Math.round((c.volume ?? 1) * 100) + '%')}
       <label class="check"><input type="checkbox" id="mut" ${c.muted ? 'checked' : ''}> Sem som</label>
-      <label class="check"><input type="checkbox" id="adn" ${c.audioFx?.denoise ? 'checked' : ''}> Limpar ruído de fundo</label>
+      <label class="check"><input type="checkbox" id="astudio" ${c.audioFx?.studio ? 'checked' : ''}> <b>Voz de estúdio</b> (IA: ruído, eco e sibilantes)</label>
+      ${c.audioFx?.studio ? srow('Intensidade', 'asm', 0.3, 1, 0.05, c.audioFx.studioMix ?? 0.85, Math.round((c.audioFx.studioMix ?? 0.85) * 100) + '%') : ''}
+      <label class="check"><input type="checkbox" id="adn" ${c.audioFx?.denoise ? 'checked' : ''}> Limpar ruído de fundo (simples)</label>
       <label class="check"><input type="checkbox" id="avo" ${c.audioFx?.voice ? 'checked' : ''}> Realçar voz (compressor)</label>
       <select id="aeq"><option value="">Equalização: nenhuma</option>${[['warm', 'Voz quente'], ['bright', 'Voz brilhante'], ['phone', 'Efeito telefone']].map(([v, l]) => `<option value="${v}" ${c.audioFx?.eq === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      ${isAud ? `${srow('Fade entrada', 'fi', 0, 10, 0.1, c.fadeIn || 0)}${srow('Fade saída', 'fo', 0, 10, 0.1, c.fadeOut || 0)}` : ''}</section>` : ''}
+      ${isAud ? `${srow('Fade entrada', 'fi', 0, 10, 0.1, c.fadeIn || 0)}${srow('Fade saída', 'fo', 0, 10, 0.1, c.fadeOut || 0)}` : ''}
+      ${syncTargets(c).length ? `<label class="field"><span>Sincronizar pelo som com</span><select id="syncWith"><option value="">Escolher clip…</option>${syncTargets(c).map(o => `<option value="${o.c.id}">${esc(assetById(o.c.assetId)?.name || 'clip')} · ${fmtT(o.c.start, 1)}</option>`).join('')}</select></label>` : ''}
+      ${isAud ? `<button class="btn sm" data-x="beats">${P.beatGrid?.clipId === c.id ? `Ritmo: ${P.beatGrid.bpm} BPM · ${P.beatGrid.times.length} batidas` : 'Detetar ritmo (batidas)'}</button>
+        ${P.beatGrid?.clipId === c.id ? `<div class="row"><select id="beatEvery">${[[1, 'Cortar a cada batida'], [2, 'A cada 2 batidas'], [4, 'A cada compasso (4)'], [8, 'A cada 2 compassos']].map(([v, l]) => `<option value="${v}" ${v === 2 ? 'selected' : ''}>${l}</option>`).join('')}</select><button class="btn sm primary" data-x="beatCut">Cortar ao ritmo</button></div><button class="link" data-x="beatClear">Esconder batidas</button>
+        <span class="hint">Reposiciona os clips da pista de vídeo principal para que cada corte caia numa batida (a partir do início da música). As batidas também servem de pontos magnéticos.</span>` : ''}` : ''}</section>` : ''}
   </div>`;
   box.scrollTop = scroll;
   const set = fn => live(fn);
@@ -447,6 +500,13 @@ function renderInspector() {
   const chk = (id, fn) => { const i = $('#' + id, box); if (i) i.onchange = () => mutate(() => fn(i.checked)); };
   chk('rev', v => c.reverse = v); chk('frz', v => c.freeze = v); chk('stab', v => c.stabilize = v); chk('mut', v => c.muted = v);
   chk('adn', v => (c.audioFx ||= {}).denoise = v); chk('avo', v => (c.audioFx ||= {}).voice = v);
+  chk('astudio', v => (c.audioFx ||= {}).studio = v); chk('smooth', v => c.smooth = v);
+  bindSrow(box, 'asm', v => set(() => c.audioFx.studioMix = v), v => Math.round(v * 100) + '%');
+  chk('bfaces', v => { c.blur = { ...(c.blur || {}), faces: v }; if (v && !a?.hasTrack) requestTrack(a); });
+  for (const i of $$('[data-bobj]', box)) i.onchange = () => mutate(() => { const o = new Set(c.blur?.objects || []); i.checked ? o.add(i.dataset.bobj) : o.delete(i.dataset.bobj); c.blur = { ...(c.blur || {}), objects: [...o] }; });
+  segBind('mcang', v => { addCut(P.multicam, c.start, Number(v)); rebuildProgram(P); });
+  bindFollow(box, c);
+  const sw = $('#syncWith', box); if (sw) sw.onchange = () => syncClip(c, sw.value);
   chk('ck', v => c.chroma = v ? { color: '#00ff00', similarity: 0.15, blend: 0.06 } : null);
   const selc = (id, fn) => { const i = $('#' + id, box); if (i) i.onchange = () => mutate(() => fn(i.value)); };
   selc('blend', v => c.blend = v === 'normal' ? null : v);
@@ -470,6 +530,11 @@ function renderInspector() {
     if (x === 'kfClear') mutate(() => { c.keyframes = null; });
     if (x === 'track') requestTrack(a);
     if (x === 'drawMask') drawMask(c);
+    if (x === 'trackObj') pickObject(c, a);
+    if (x === 'beats') detectClipBeats(c, a);
+    if (x === 'beatClear') mutate(() => P.beatGrid = null);
+    if (x === 'beatCut') cutToBeats(Number($('#beatEvery', box).value) || 2);
+    const dob = e.target.closest('[data-delobj]'); if (dob && await confirmDlg('Apagar seguimento', 'O objeto deixa de ser desfocado ou seguido nos clips que o usam.', 'Apagar', true)) { await api(`/api/assets/${a.id}/objtrack/${dob.dataset.delobj}`, { method: 'DELETE' }); await loadAssets(); mutate(() => { if (c.blur?.objects) c.blur.objects = c.blur.objects.filter(o => o !== dob.dataset.delobj); }); }
     if (x === 'noColor') mutate(() => c.enhance = null);
     if (x === 'autoColor') {
       toast('A analisar a imagem do clip…');
@@ -504,7 +569,8 @@ function renderTextInspector(box, c, scroll) {
     <section><span class="sec">Posição e tempo</span>
       ${srow('Horizontal', 'tx', 0, 1, 0.01, c.pos?.x ?? 0.5)}${srow('Vertical', 'ty', 0, 1, 0.01, c.pos?.y ?? 0.5)}
       ${srow('Duração', 'td', 0.3, 30, 0.1, c.dur)}
-      <select id="tan">${[['fade', 'Animação: aparecer'], ['pop', 'Animação: saltar'], ['slide', 'Animação: subir'], ['none', 'Sem animação']].map(([v, l]) => `<option value="${v}" ${(c.anim || 'fade') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></section>
+      <select id="tan">${ANIMS.map(([v, l]) => `<option value="${v}" ${(c.anim || 'fade') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></section>
+    ${followSection(c)}
   </div>`;
   box.scrollTop = scroll;
   $('#txt', box).oninput = e => live(() => c.text = e.target.value);
@@ -515,6 +581,7 @@ function renderTextInspector(box, c, scroll) {
   $('#tbox', box).onchange = e => mutate(() => s.box = e.target.checked); $('#tup', box).onchange = e => mutate(() => s.uppercase = e.target.checked);
   $('#tf', box).onchange = e => mutate(() => s.font = e.target.value.trim());
   $('#tan', box).onchange = e => mutate(() => c.anim = e.target.value);
+  bindFollow(box, c);
   $('#tw', box).onclick = e => { const b = e.target.closest('button'); if (b) mutate(() => s.weight = b.dataset.v); };
   box.onclick = e => { const cmd = e.target.closest('[data-cmd]'); if (cmd) command(cmd.dataset.cmd); };
 }
@@ -527,6 +594,9 @@ function renderProjectInspector(box, scroll) {
       <div class="actions">${[['16:9', 1920, 1080], ['9:16', 1080, 1920], ['1:1', 1080, 1080], ['4:5', 1080, 1350], ['4K', 3840, 2160]].map(([l, w, hh]) => `<button class="btn sm ${P.width === w && P.height === hh ? 'primary' : ''}" data-fmt="${w}x${hh}">${l}</button>`).join('')}</div>
       <div class="grid2"><label class="field"><span>FPS</span><select id="pfps">${[24, 25, 30, 50, 60].map(f => `<option ${P.fps === f ? 'selected' : ''}>${f}</option>`).join('')}</select></label><label class="field"><span>Fundo</span><input type="color" id="pbg" value="${P.bg || '#000000'}"></label></div>
       <label class="check"><input type="checkbox" id="pduck" ${P.duck !== false ? 'checked' : ''}> Baixar a música quando há fala</label>
+      ${P.duck !== false ? `<div class="seg small" id="pduckl">${[['light', 'Pouco'], ['medium', 'Médio'], ['strong', 'Muito']].map(([v, l]) => `<button data-v="${v}" class="${(P.duckLevel || 'medium') === v ? 'on' : ''}">${l}</button>`).join('')}</div>` : ''}
+      <label class="field"><span>Gama dinâmica</span><select id="phdr"><option value="">SDR Rec.709 (normal)</option><option value="hlg" ${P.hdr === 'hlg' ? 'selected' : ''}>HDR HLG (TV, YouTube)</option><option value="pq" ${P.hdr === 'pq' ? 'selected' : ''}>HDR10 (PQ)</option></select></label>
+      ${P.hdr ? '<span class="hint">Exporta em HEVC 10 bits Rec.2100. Clips SDR são convertidos para HDR; os gráficos ficam no branco de referência (203 nits).</span>' : usedAssets().some(x => x.info?.hdr) ? '<span class="hint">Há clips HDR neste projeto: na exportação SDR são convertidos com mapeamento de tons.</span>' : ''}
       <span class="hint">Duração: ${fmtT(duration(), 1)} · ${P.tracks.reduce((s, t) => s + t.clips.length, 0)} clips</span></section>
     <section id="wsSec" hidden><span class="sec">Equipa</span><label class="field"><span>Espaço de trabalho</span><select id="pws"></select></label><span class="hint">Quem pertence a este espaço (e às subequipas acima dele) pode ver ou editar o projeto, conforme o papel.</span></section>
     <section><span class="sec">Marca</span>
@@ -542,6 +612,8 @@ function renderProjectInspector(box, scroll) {
   num('pw', v => P.width = Math.max(2, Math.round(Number(v) / 2) * 2)); num('phh', v => P.height = Math.max(2, Math.round(Number(v) / 2) * 2));
   num('pfps', v => P.fps = Number(v)); num('pbg', v => P.bg = v);
   $('#pduck', box).onchange = e => mutate(() => P.duck = e.target.checked);
+  if ($('#pduckl', box)) $('#pduckl', box).onclick = e => { const b = e.target.closest('button'); if (b) mutate(() => P.duckLevel = b.dataset.v); };
+  $('#phdr', box).onchange = e => mutate(() => P.hdr = e.target.value || null);
   api('/api/workspaces').then(ws => { if (!ws.length || !$('#wsSec', box)) return; $('#wsSec', box).hidden = false; $('#pws', box).innerHTML = `<option value="">Nenhum (só o dono)</option>` + ws.map(w => `<option value="${w.id}" ${P.workspaceId === w.id ? 'selected' : ''}>${esc(w.name)}</option>`).join(''); $('#pws', box).onchange = e => mutate(() => P.workspaceId = e.target.value || null, { render: false }); }).catch(() => { });
   box.onclick = async e => {
     const f = e.target.closest('[data-fmt]'); if (f) { const [w, hh] = f.dataset.fmt.split('x').map(Number); mutate(() => { P.width = w; P.height = hh; for (const t of P.tracks) for (const c of t.clips) if (t.kind === 'video' && (w / hh) !== (16 / 9) && !c.reframe) c.reframe = { mode: 'auto' }; }); const need = usedAssets().filter(a => a?.kind === 'video' && !a.hasTrack); if (need.length && w < hh) need.forEach(requestTrack); }
@@ -571,6 +643,7 @@ function renderTimeline() {
   let rh = '';
   for (let t = 0; t <= D; t += step) rh += `<div class="tick" style="left:${t * zoom}px">${fmtT(t)}</div>`;
   if (step >= 1) for (let t = step / 2; t <= D; t += step) rh += `<div class="tick minor" style="left:${t * zoom}px"></div>`;
+  if (P.beatGrid?.times?.length && zoom * 60 / (P.beatGrid.bpm || 120) > 5) { const down = new Set(P.beatGrid.down || []); for (const b of P.beatGrid.times) rh += `<div class="beat ${down.has(b) ? 'down' : ''}" style="left:${b * zoom}px"></div>`; }
   for (const m of P.markers || []) rh += `<div class="mk" data-mk="${m.id}" style="left:${m.t * zoom}px" title="${esc(m.label || 'Marcador')} — ${fmtT(m.t, 1)}"></div>`;
   for (const c of (P.comments || []).filter(c => !c.resolved)) rh += `<div class="cm" style="left:${c.t * zoom}px" title="${esc(c.text)}"></div>`;
   $('#ruler', el).innerHTML = rh;
@@ -653,7 +726,7 @@ function setZoom(z) {
 }
 
 function snapPoints(exclude) {
-  const pts = [0, playhead, ...(P.markers || []).map(m => m.t)];
+  const pts = [0, playhead, ...(P.markers || []).map(m => m.t), ...(P.beatGrid?.times || [])];
   for (const t of P.tracks) for (const c of t.clips) if (!exclude.has(c.id)) pts.push(c.start, tEnd(t, c));
   return pts;
 }
@@ -819,6 +892,7 @@ function onKey(e) {
   else if (k === 'Home') seek(0); else if (k === 'End') seek(duration());
   else if (k === '+' || k === '=') setZoom(zoom * 1.25); else if (k === '-') setZoom(zoom / 1.25);
   else if (k === 'Escape') { sel.clear(); renderAll(); }
+  else if (P.multicam && /^[1-9]$/.test(k) && !mod && Number(k) <= P.multicam.angles.length) { e.preventDefault(); liveCut(Number(k) - 1); }
 }
 
 // ---------- visor / reprodução ----------
@@ -833,7 +907,7 @@ function seek(t) {
   playhead = clamp(t, 0, Math.max(duration(), 0));
   if (playing) { playFrom = playhead; playStart = performance.now(); }
   $('.exact', el)?.remove(); $('.exact-badge', el)?.remove();
-  placePlayhead(); renderStage(); updateTC();
+  placePlayhead(); renderStage(); updateTC(); queueScope();
   if (leftTab === 'script') renderScript.hl?.();
   // mantém o cursor visível
   const sc = $('#tlScroll', el); const x = playhead * zoom;
@@ -846,8 +920,21 @@ function play() {
   playing = true; playFrom = playhead; playStart = performance.now();
   $('#playIcon', el).innerHTML = '<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>';
   $('.exact', el)?.remove(); $('.exact-badge', el)?.remove();
+  if (pv.on && pv.stale) ensurePreview();
+  const pvv = pv.on && !pv.stale && pv.url ? smoothVideo() : null;
+  if (pvv) { for (const m of media.values()) m.pause?.(); pvv.currentTime = playhead; pvv.play().catch(() => { }); }
+  let lastScope = 0;
   const loop = () => {
     if (!playing) return;
+    if (pvv) { // reprodução do render: o tempo vem do próprio vídeo
+      playhead = pvv.currentTime;
+      if (pvv.ended || playhead >= duration() - 0.02) { playhead = duration(); stop(); renderStage(); return; }
+      placePlayhead(); updateTC();
+      if (scopeMode && performance.now() - lastScope > 250) { lastScope = performance.now(); scopeFromElement(pvv); }
+      const sc = $('#tlScroll', el); const x = playhead * zoom; if (x > sc.scrollLeft + sc.clientWidth - 40) sc.scrollLeft = x - 60;
+      rafId = requestAnimationFrame(loop); return;
+    }
+    if (scopeMode && performance.now() - lastScope > 250) { lastScope = performance.now(); const top = [...media.values()].filter(m => m.tagName === 'VIDEO' && m.parentElement?.classList.contains('layer')).pop(); if (top) scopeFromElement(top); }
     playhead = playFrom + (performance.now() - playStart) / 1000;
     if (playhead >= duration()) { playhead = duration(); stop(); renderStage(); return; }
     placePlayhead(); renderStage(true); updateTC();
@@ -859,6 +946,8 @@ function play() {
 }
 function stop() {
   playing = false; cancelAnimationFrame(rafId);
+  const pvv = el && $('.pv-video', el); if (pvv) { pvv.pause(); pvv.remove(); }
+  queueScope();
   if (el) $('#playIcon', el).innerHTML = '<path d="M7 4v16l13-8z"/>';
   for (const m of media.values()) m.pause?.();
 }
@@ -886,7 +975,7 @@ function renderStage(fromLoop) {
   st.style.background = P.bg || '#000';
   const active = new Set();
   // camadas de vídeo: pistas por ordem (a última é a de cima)
-  let z = 1;
+  let z = 1; const blurBoxes = [];
   for (const tr of P.tracks) {
     if (tr.kind !== 'video' || tr.hidden) continue;
     for (const c of tr.clips) {
@@ -899,6 +988,8 @@ function renderStage(fromLoop) {
       layer.style.zIndex = z++;
       const lt = t - c.start, sp = c.speed || 1;
       let scale = kfAt(c.keyframes?.scale, lt, c.transform?.scale ?? 1), x = kfAt(c.keyframes?.x, lt, c.transform?.x || 0), y = kfAt(c.keyframes?.y, lt, c.transform?.y || 0);
+      const fpv = c.follow?.points?.length ? pointAt(c.follow.points, t) : null; if (fpv) { x = fpv.x - 0.5; y = fpv.y - 0.5; }
+      if (c.blur && kind === 'video') blurBoxes.push({ c, a, z, srcT: c.in + lt * sp });
       let op = c.opacity ?? 1;
       const tdr = c.transition?.dur || 0.5;
       if (c.transition?.type === 'dissolve' && lt < tdr) op *= lt / tdr;
@@ -940,6 +1031,7 @@ function renderStage(fromLoop) {
       }
     }
   }
+  drawBlurBoxes(st, blurBoxes, sw, sh);
   // áudio
   for (const tr of P.tracks) {
     if (tr.kind !== 'audio') continue;
@@ -967,12 +1059,21 @@ function renderStage(fromLoop) {
       if (c.anim !== 'none') { if (lt < 0.25) op = lt / 0.25; if (c.dur - lt < 0.25) op = (c.dur - lt) / 0.25; }
       if (c.anim === 'pop' && lt < 0.25) sc = 0.8 + 0.2 * lt / 0.25;
       if (c.anim === 'slide' && lt < 0.3) dy = 60 * k * (1 - lt / 0.3);
+      let px0 = c.pos?.x ?? 0.5, py0 = c.pos?.y ?? 0.5;
+      const fp = c.follow?.points?.length ? pointAt(c.follow.points, t) : null; if (fp) { px0 = fp.x; py0 = fp.y; }
+      const ad = c.animDur || 0.35, e3 = q => Math.pow(1 - q, 3);
+      if (c.anim === 'slideL' && lt < ad) px0 -= (px0 + 0.5) * e3(lt / ad);
+      if (c.anim === 'slideR' && lt < ad) px0 += (1.5 - px0) * e3(lt / ad);
+      if (c.anim === 'drop' && lt < ad) py0 -= (py0 + 0.3) * e3(lt / ad);
       const d = h(`<div class="tx"></div>`); d.textContent = s.uppercase ? c.text.toUpperCase() : c.text;
-      Object.assign(d.style, { left: (c.pos?.x ?? 0.5) * 100 + '%', top: `calc(${(c.pos?.y ?? 0.5) * 100}% + ${dy}px)`, fontSize: px + 'px', fontWeight: { medium: 500, bold: 700, black: 900 }[s.weight || 'bold'], color: s.color || '#fff', opacity: op, zIndex: 100, transform: `translate(-50%,-50%) scale(${sc})`, fontFamily: s.font ? `"${s.font.replace(/-.*/, '')}", -apple-system, sans-serif` : '-apple-system, "SF Pro Display", sans-serif', fontStyle: /italic/i.test(s.font || '') ? 'italic' : 'normal' });
+      if (c.anim === 'roll') d.dataset.roll = String(lt / c.dur);
+      Object.assign(d.style, { left: px0 * 100 + '%', top: `calc(${py0 * 100}% + ${dy}px)`, fontSize: px + 'px', fontWeight: { medium: 500, bold: 700, black: 900 }[s.weight || 'bold'], color: s.color || '#fff', opacity: op, zIndex: 100, transform: `translate(-50%,-50%) scale(${sc})`, fontFamily: s.font ? `"${s.font.replace(/-.*/, '')}", -apple-system, sans-serif` : '-apple-system, "SF Pro Display", sans-serif', fontStyle: /italic/i.test(s.font || '') ? 'italic' : 'normal' });
       if (s.stroke) d.style.webkitTextStroke = `${s.stroke * k * (P.height / 1080) * 2}px ${s.strokeColor || '#000'}`, d.style.paintOrder = 'stroke fill';
       if (s.box) Object.assign(d.style, { background: s.boxColor ? hexA(s.boxColor) : 'rgba(0,0,0,.6)', padding: `${px * 0.25}px ${px * 0.35}px`, borderRadius: px * 0.22 + 'px' });
       else if (s.shadow !== false) d.style.textShadow = `0 ${px * 0.04}px ${px * 0.18}px rgba(0,0,0,.75)`;
+      if (s.align === 'center' || c.text.includes('\n')) d.style.textAlign = s.align || 'center';
       st.append(d);
+      if (d.dataset.roll) { const hh = d.offsetHeight; d.style.top = (sh - Number(d.dataset.roll) * (sh + hh)) + 'px'; d.style.transform = `translate(-50%,0) scale(${sc})`; }
     }
   }
   // legendas
@@ -1005,6 +1106,7 @@ function renderStage(fromLoop) {
   $('.safe', st)?.remove(); if (showSafe) st.append(h(`<div class="safe ${vertical() ? 'v' : ''}"></div>`));
   $('.stage-empty', st)?.remove();
   if (!P.tracks.some(tr => tr.clips.length)) st.append(h('<div class="stage-empty">Arrasta clips da biblioteca (à esquerda) para a linha de tempo, ou larga ficheiros aqui.</div>'));
+  if (leftTab === 'mcam' && P.multicam) updateMcPreviews(fromLoop);
 }
 // máscara na pré-visualização (aproximação CSS do que o render faz)
 function applyMaskCSS(m, mk) {
@@ -1066,6 +1168,7 @@ async function exportDialog() {
       ${[['master', 'Master alta qualidade', `H.264 · ${P.width}×${P.height} · −16 LUFS`], ['social', vert ? 'Reels / TikTok / Shorts' : 'YouTube / redes', 'H.264 · −14 LUFS (volume das plataformas)'], ['tv', 'Televisão (broadcast)', 'ProRes 422 HQ · −23 LUFS (EBU R128)'], ['hevc', 'HEVC 10-bit', 'Ficheiro mais pequeno, mais gama de cor'], ['light', 'Leve (partilha rápida)', 'H.264 · 720p']].map(([v, l, s], i) => `<button data-v="${v}" class="${i === (vert ? 1 : 0) ? 'on' : ''}"><b>${l}</b><small>${s}</small></button>`).join('')}</div></div>
     <div class="grid2"><label class="field"><span>Resolução</span><select id="xres">${[[P.height, `Do projeto (${P.width}×${P.height})`], ...[2160, 1440, 1080, 720].filter(x => x !== P.height && x <= Math.max(P.height, 2160)).map(hh => [hh, `${Math.round(P.width * hh / P.height)}×${hh}`])].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
     <label class="field"><span>Capa no segundo</span><input type="number" id="xcov" value="${Math.min(1, duration() / 3).toFixed(1)}" min="0" step="0.1"></label></div>
+    <label class="field"><span>Gama dinâmica</span><select id="xhdr"><option value="">SDR Rec.709</option><option value="hlg" ${P.hdr === 'hlg' ? 'selected' : ''}>HDR HLG (HEVC 10 bits)</option><option value="pq" ${P.hdr === 'pq' ? 'selected' : ''}>HDR10 PQ (HEVC 10 bits)</option></select></label>
     <label class="check"><input type="checkbox" id="xsrt" checked> Gerar também ficheiro de legendas (SRT) e capa (JPG)</label>
     <p class="hint">A exportação corre em segundo plano; podes continuar a editar. Acompanha em Tarefas.</p></div>`);
   body.querySelector('#xdest').onclick = e => { const b = e.target.closest('button'); if (!b) return; body.querySelectorAll('#xdest button').forEach(x => x.classList.toggle('on', x === b)); if (b.dataset.v === 'light') body.querySelector('#xres').value = Math.min(P.height, 720) === P.height ? P.height : 720; };
@@ -1073,7 +1176,7 @@ async function exportDialog() {
     const d = m.querySelector('#xdest .on').dataset.v;
     const res = Number(m.querySelector('#xres').value);
     const preset = { master: { codec: 'h264', loudness: -16 }, social: { codec: 'h264', loudness: -14 }, tv: { codec: 'prores', loudness: -23 }, hevc: { codec: 'hevc', loudness: -16 }, light: { codec: 'h264', loudness: -14 } }[d];
-    return { ...preset, height: res, coverAt: Number(m.querySelector('#xcov').value) || 0, subtitles: m.querySelector('#xsrt').checked, cover: m.querySelector('#xsrt').checked };
+    return { ...preset, hdr: m.querySelector('#xhdr').value || null, height: res, coverAt: Number(m.querySelector('#xcov').value) || 0, subtitles: m.querySelector('#xsrt').checked, cover: m.querySelector('#xsrt').checked };
   } }] });
   if (!r) return;
   await api(`/api/projects/${P.id}/export`, { method: 'POST', body: { preset: r } });
@@ -1130,3 +1233,302 @@ document.addEventListener('click', async e => {
   P = await api(`/api/projects/${P.id}/restore`, { method: 'POST', body: { t: Number(b.dataset.ver) } });
   undo = []; redo = []; renderAll(); toast('Versão restaurada');
 });
+
+// =====================================================================
+// Funcionalidades avançadas: seguimento, sincronização, ritmo, multicâmara,
+// gráficos, sons, reprodução fluida e medidores
+// =====================================================================
+
+// ---------- seguir objetos ----------
+function followCandidates(c) {
+  const s0 = c.start, e0 = c.dur != null ? c.start + c.dur : end(c), out = [];
+  for (const t of P.tracks) if (t.kind === 'video') for (const v of t.clips) {
+    if (v.id === c.id || v.start >= e0 || end(v) <= s0) continue;
+    const a = assetById(v.assetId); if (a?.kind !== 'video') continue;
+    for (const o of a.objTracks || []) out.push({ key: `${v.id}|${o.id}`, label: `${o.name} · ${a.name}`, v, a, o });
+    if (a.hasTrack) out.push({ key: `${v.id}|face`, label: `Rosto principal · ${a.name}`, v, a, face: true });
+  }
+  return out;
+}
+function followSection(c) {
+  const cands = followCandidates(c);
+  if (!cands.length && !c.follow) return '';
+  return `<section><span class="sec">Seguir objeto</span>
+    <select id="fsel"><option value="">Posição fixa</option>${cands.map(x => `<option value="${esc(x.key)}" ${c.follow?.key === x.key ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select>
+    ${c.follow ? srow('Desvio X', 'fdx', -0.5, 0.5, 0.01, c.follow.dx || 0) + srow('Desvio Y', 'fdy', -0.5, 0.5, 0.01, c.follow.dy || 0) : ''}
+    <span class="hint">${c.text != null ? 'O texto' : 'O clip'} acompanha o objeto. Usa os desvios para o pôr ao lado (por exemplo, uma etiqueta por cima de uma pessoa).</span></section>`;
+}
+async function followSamples(cand) {
+  const ck = cand.face ? cand.a.id + ':face' : cand.a.id + ':' + cand.o.id;
+  if (objTrackCache.has(ck)) return objTrackCache.get(ck);
+  let samples;
+  if (cand.face) { const tk = tracks.get(cand.a.id) || await api(`/api/assets/${cand.a.id}/track`); samples = faceTracks(tk)[0] || []; }
+  else samples = (await api(`/api/assets/${cand.a.id}/objtrack/${cand.o.id}`)).samples;
+  objTrackCache.set(ck, samples); return samples;
+}
+function followFrom(c, cand, samples, dx, dy) {
+  const s0 = c.start, e0 = c.dur != null ? c.start + c.dur : end(c);
+  const raw = followPoints(cand.v, cand.a, samples, P, { dx, dy, from: s0, to: e0 });
+  if (!raw.length) return null;
+  const pts = []; // 10 pontos por segundo: os comandos da exportação são por degraus
+  for (let t = raw[0].t; t <= raw[raw.length - 1].t + 1e-6; t += 0.1) { const q = pointAt(raw, t); pts.push({ t: r3(t), x: r3(q.x), y: r3(q.y) }); }
+  return { key: cand.key, dx, dy, points: pts };
+}
+function bindFollow(box, c) {
+  const fs2 = $('#fsel', box); if (!fs2) return;
+  fs2.onchange = async () => {
+    if (!fs2.value) return mutate(() => c.follow = null);
+    const cand = followCandidates(c).find(x => x.key === fs2.value); if (!cand) return;
+    try { const smp = await followSamples(cand); const f = followFrom(c, cand, smp, 0, c.text != null ? -0.12 : 0); if (!f) return toast('O objeto não aparece no intervalo deste clip.', true); mutate(() => c.follow = f); }
+    catch (e) { toast(e.message, true); }
+  };
+  const upd = () => { const cand = followCandidates(c).find(x => x.key === c.follow?.key); const smp = cand && objTrackCache.get(cand.face ? cand.a.id + ':face' : cand.a.id + ':' + cand.o.id); if (smp) { const f = followFrom(c, cand, smp, c.follow.dx, c.follow.dy); if (f) c.follow.points = f.points; } };
+  bindSrow(box, 'fdx', v => live(() => { c.follow.dx = v; upd(); }));
+  bindSrow(box, 'fdy', v => live(() => { c.follow.dy = v; upd(); }));
+}
+// volta a calcular percursos quando o clip seguido mudou de sítio (com amostras já em cache)
+function refreshFollowers() {
+  for (const t of P.tracks) for (const c of t.clips) {
+    if (!c.follow?.key) continue;
+    const cand = followCandidates(c).find(x => x.key === c.follow.key); if (!cand) continue;
+    const smp = objTrackCache.get(cand.face ? cand.a.id + ':face' : cand.a.id + ':' + cand.o.id); if (!smp) continue;
+    const f = followFrom(c, cand, smp, c.follow.dx || 0, c.follow.dy || 0); if (f) c.follow.points = f.points;
+  }
+}
+// desenhar a caixa do objeto a seguir no visor
+function pickObject(c, a) {
+  if (playhead < c.start || playhead >= end(c)) seek(c.start + 0.01);
+  const st = $('#stage', el); const cv = h('<canvas class="pick" style="position:absolute;inset:0;width:100%;height:100%;z-index:300;cursor:crosshair"></canvas>'); st.append(cv);
+  cv.width = st.clientWidth; cv.height = st.clientHeight; const g = cv.getContext('2d');
+  const hint = () => { g.fillStyle = 'rgba(0,0,0,.55)'; g.fillRect(0, 0, cv.width, 30); g.fillStyle = '#fff'; g.font = '13px -apple-system'; g.fillText('Desenha uma caixa justa à volta do objeto · Esc cancela', 12, 20); };
+  hint(); let p0 = null;
+  cv.onpointerdown = e => { p0 = [e.offsetX, e.offsetY]; cv.setPointerCapture(e.pointerId); };
+  cv.onpointermove = e => { if (!p0) return; g.clearRect(0, 0, cv.width, cv.height); hint(); g.strokeStyle = '#F5B83D'; g.lineWidth = 2; g.strokeRect(p0[0], p0[1], e.offsetX - p0[0], e.offsetY - p0[1]); };
+  const close = () => { cv.remove(); document.removeEventListener('keydown', esc2); };
+  const esc2 = e => { if (e.key === 'Escape') close(); }; document.addEventListener('keydown', esc2);
+  cv.onpointerup = async e => {
+    const p1 = [e.offsetX, e.offsetY]; close(); if (!p0) return;
+    const geo = clipGeometry(c, a, P);
+    const [x0, y0] = geo.toSource(Math.min(p0[0], p1[0]) / cv.width, Math.min(p0[1], p1[1]) / cv.height);
+    const [x1, y1] = geo.toSource(Math.max(p0[0], p1[0]) / cv.width, Math.max(p0[1], p1[1]) / cv.height);
+    const box = { x: clamp(x0, 0, 1), y: clamp(y0, 0, 1), w: clamp(x1, 0, 1) - clamp(x0, 0, 1), h: clamp(y1, 0, 1) - clamp(y0, 0, 1) };
+    if (box.w < 0.01 || box.h < 0.01) return toast('A caixa é demasiado pequena.', true);
+    const name = await promptDlg('Nome do objeto', `Objeto ${(a.objTracks?.length || 0) + 1}`, 'Seguir'); if (name == null) return;
+    const sp = c.speed || 1, t0 = c.in + Math.max(0, playhead - c.start) * sp;
+    try { await api(`/api/assets/${a.id}/objtrack`, { method: 'POST', body: { t0, t1: c.out, box, name } }); kickJobs(); toast('A seguir o objeto…'); } catch (err) { toast(err.message, true); }
+  };
+}
+// pré-visualização da desfocagem (aproximação com backdrop-filter)
+function drawBlurBoxes(st, list, sw, sh) {
+  $$('.blurbox', st).forEach(x => x.remove());
+  for (const { c, a, z, srcT } of list) {
+    const regions = [];
+    if (c.blur.faces && tracks.get(a.id)) for (const pts of faceTracks(tracks.get(a.id))) regions.push({ pts, hold: 1.2 / (tracks.get(a.id).rate || 2) });
+    for (const oid of c.blur.objects || []) {
+      const ck = a.id + ':' + oid, smp = objTrackCache.get(ck);
+      if (smp) regions.push({ pts: smp, hold: 0.15 });
+      else if (!objTrackCache.has(ck + ':loading')) { objTrackCache.set(ck + ':loading', 1); api(`/api/assets/${a.id}/objtrack/${oid}`).then(r => { objTrackCache.set(ck, r.samples); renderStage(); }).catch(() => { }); }
+    }
+    const geo = clipGeometry(c, a, P);
+    for (const rg of regions) {
+      const b = samplePathAt(rg.pts, srcT, rg.hold); if (!b) continue;
+      const pad = 1.35, cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+      const [x0, y0] = geo.toCanvas(cx - b.w * pad / 2, cy - b.h * pad / 2), [x1, y1] = geo.toCanvas(cx + b.w * pad / 2, cy + b.h * pad / 2);
+      const d = h('<div class="blurbox"></div>');
+      Object.assign(d.style, { left: x0 * sw + 'px', top: y0 * sh + 'px', width: (x1 - x0) * sw + 'px', height: (y1 - y0) * sh + 'px', zIndex: z + 0.5 });
+      st.append(d);
+    }
+  }
+}
+
+// ---------- sincronização pelo som ----------
+function syncTargets(c) {
+  const a = assetById(c.assetId); if (!a?.info?.audio) return [];
+  const out = [];
+  for (const t of P.tracks) if (t.kind !== 'text') for (const o of t.clips) { if (o.id === c.id || o.assetId === c.assetId) continue; if (assetById(o.assetId)?.info?.audio) out.push({ t, c: o }); }
+  return out;
+}
+async function syncClip(c, refClipId) {
+  const ref = findClip(refClipId).c; if (!ref) return;
+  toast('A comparar as formas de onda…');
+  try {
+    const r = await api('/api/sync', { method: 'POST', body: { refId: ref.assetId, otherId: c.assetId } });
+    if (r.confidence < 0.2) toast('Sincronizei, mas com pouca certeza: confirma a ouvir.', true);
+    mutate(() => {
+      const rs = ref.speed || 1; let start = ref.start + (c.in + r.offset - ref.in) / rs;
+      if (start < 0) { c.in = r3(c.in - start); start = 0; }
+      c.start = r3(start);
+      const refA = assetById(ref.assetId), ca = assetById(c.assetId);
+      // som externo (só áudio) a acompanhar a câmara: silencia o som da câmara
+      if (ca?.kind === 'audio' && refA?.kind === 'video') ref.muted = true;
+      if (refA?.kind === 'audio' && ca?.kind === 'video') c.muted = true;
+    });
+    toast(`Sincronizado (desvio ${r.offset >= 0 ? '+' : ''}${r.offset.toFixed(3)} s). O som da câmara ficou silenciado.`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ---------- ritmo ----------
+async function detectClipBeats(c, a) {
+  toast('A ouvir o ritmo…');
+  try {
+    const b = await api(`/api/assets/${a.id}/beats`, { method: 'POST' });
+    const sp = c.speed || 1, map = x => r3(c.start + (x - c.in) / sp);
+    const inClip = x => x >= c.in - 0.01 && x <= c.out + 0.01;
+    mutate(() => P.beatGrid = { clipId: c.id, assetId: a.id, bpm: b.bpm, times: b.beats.filter(inClip).map(map), down: b.downbeats.filter(inClip).map(map) });
+    toast(`${b.bpm} BPM · ${P.beatGrid.times.length} batidas na linha de tempo`);
+  } catch (e) { toast(e.message, true); }
+}
+function cutToBeats(every) {
+  const g = P.beatGrid; if (!g?.times?.length) return;
+  const tr = P.tracks.find(t => t.kind === 'video' && !t.multicam && !t.hidden && t.clips.length);
+  if (!tr) return toast('Não há clips de vídeo para cortar.', true);
+  let n = 0;
+  mutate(() => {
+    const clips = tr.clips.filter(c => !c.locked);
+    for (const c of clips) { const a = assetById(c.assetId); c.maxOut = a?.kind === 'image' ? c.in + 3600 : a?.info?.duration ?? c.out; }
+    const first = Math.min(...clips.map(c => c.start));
+    n = retimeToBeats(clips, g.times, every, Math.max(first, g.times[0]));
+    for (const c of clips) delete c.maxOut;
+  });
+  toast(n ? `${n} clips alinhados com as batidas` : 'Não consegui alinhar (há batidas suficientes?)', !n);
+}
+
+// ---------- multicâmara ----------
+function liveCut(k) {
+  mutate(() => { addCut(P.multicam, playhead, k); rebuildProgram(P); }, { render: false });
+  renderTimeline(); if (!playing) renderStage();
+  $$('.mc-angle', el).forEach(x => x.classList.toggle('on', Number(x.dataset.ang) === k));
+}
+const mcVideos = new Map();
+function renderMulticam(pane) {
+  const mc = P.multicam;
+  const ref = assetById(mc.audioAssetId), tr = transcripts.get(mc.audioAssetId);
+  const spk = tr?.speakers?.length > 1 ? tr.speakers : null;
+  const cur = [...(mc.cuts || [])].sort((a, b) => a.t - b.t).filter(c => c.t <= playhead + 1e-3).pop()?.angle ?? 0;
+  pane.innerHTML = `<div class="mc-grid">${mc.angles.map((g, k) => `<button class="mc-angle ${k === cur ? 'on' : ''}" data-ang="${k}"><div class="mc-v" data-mv="${k}"></div><span><kbd>${k + 1}</kbd> ${esc(g.name)}</span>${g.confidence != null && g.confidence < 0.25 && k ? '<small class="warn">sincronização incerta</small>' : ''}</button>`).join('')}</div>
+    <p class="hint">Reproduz e carrega nas teclas 1–${mc.angles.length} (ou clica num ângulo) para cortar em direto. Cada corte fica na pista "Programa".</p>
+    <span class="sec">Cortes automáticos por quem fala</span>
+    ${spk ? `<div class="insp">${spk.map((sp, i) => `<label class="field"><span><i class="dot" style="background:${sp.color}"></i> ${esc(sp.name)}</span><select data-spk="${mc.audioAssetId}:${i}"><option value="">—</option>${mc.angles.map((g, k) => `<option value="${k}" ${mc.speakerAngles?.[`${mc.audioAssetId}:${i}`] === k ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></label>`).join('')}
+      <label class="field"><span>Plano geral (falas longas)</span><select id="mcWide"><option value="">Nenhum</option>${mc.angles.map((g, k) => `<option value="${k}" ${mc.wide === k ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></label>
+      <button class="btn sm primary" id="mcAuto">Gerar cortes</button></div>`
+    : `<div class="panel-box"><span>${ref?.hasTranscript ? 'Identifica quem fala na transcrição do som principal para cortar automaticamente.' : 'Transcreve o som principal e identifica quem fala para cortar automaticamente.'}</span>${ref?.hasTranscript ? '' : `<button class="btn sm primary" id="mcTr">Transcrever</button>`}</div>`}
+    <span class="sec">Ângulos</span>
+    <div class="insp">${mc.angles.map((g, k) => `<div class="row"><input type="text" data-mcn="${k}" value="${esc(g.name)}"><small class="muted">${g.offset >= 0 ? '+' : ''}${g.offset.toFixed(2)} s</small></div>`).join('')}</div>
+    <div class="row" style="margin-top:10px"><button class="btn sm" id="mcClear">Limpar cortes</button><span class="muted" style="font-size:12px">${(mc.cuts || []).length} cortes</span></div>`;
+  pane.onclick = e => {
+    const b = e.target.closest('[data-ang]'); if (b) return liveCut(Number(b.dataset.ang));
+    if (e.target.id === 'mcClear') mutate(() => { mc.cuts = [{ t: 0, angle: 0 }]; rebuildProgram(P); });
+    if (e.target.id === 'mcTr') api(`/api/assets/${mc.audioAssetId}/transcribe`, { method: 'POST', body: { lang: 'auto', diarize: true } }).then(() => { kickJobs(); toast('A transcrever — depois identifica quem fala na Biblioteca'); }).catch(err => toast(err.message, true));
+    if (e.target.id === 'mcAuto') {
+      const sa = {}; for (const s2 of $$('[data-spk]', pane)) if (s2.value !== '') sa[s2.dataset.spk] = Number(s2.value);
+      if (!Object.keys(sa).length) return toast('Escolhe um ângulo para pelo menos um interveniente.', true);
+      const wide = $('#mcWide', pane).value === '' ? null : Number($('#mcWide', pane).value);
+      const words = timelineWords().filter(w => w.sp);
+      mutate(() => { mc.speakerAngles = sa; mc.wide = wide; mc.cuts = autoCuts(words, { speakerAngles: sa, wide }); rebuildProgram(P); });
+      toast(`${mc.cuts.length} cortes gerados — ajusta à mão se quiseres`);
+    }
+  };
+  pane.onchange = e => { const n = e.target.dataset.mcn; if (n != null) mutate(() => mc.angles[Number(n)].name = e.target.value || `Câmara ${Number(n) + 1}`, { render: false }); };
+  for (const [k, g] of mc.angles.entries()) {
+    let v = mcVideos.get(k);
+    if (!v || v.dataset.aid !== g.assetId) { v = document.createElement('video'); v.muted = true; v.playsInline = true; v.preload = 'auto'; v.src = `/api/assets/${g.assetId}/file`; v.dataset.aid = g.assetId; mcVideos.set(k, v); }
+    $(`[data-mv="${k}"]`, pane)?.append(v);
+  }
+  updateMcPreviews(false);
+}
+function updateMcPreviews(fromLoop) {
+  const mc = P.multicam; if (!mc) return;
+  for (const [k, v] of mcVideos) {
+    const g = mc.angles[k]; if (!g) continue;
+    const want = playhead - g.offset, inside = want >= 0 && want <= g.dur;
+    v.style.opacity = inside ? 1 : 0.25;
+    if (playing && inside) { if (v.paused) { v.currentTime = want; v.play().catch(() => { }); } else if (Math.abs(v.currentTime - want) > 0.35) v.currentTime = want; }
+    else { if (!v.paused) v.pause(); if (!fromLoop && inside && Math.abs(v.currentTime - want) > 0.05) v.currentTime = want; }
+  }
+  if (fromLoop) { const cur = [...(mc.cuts || [])].sort((a, b) => a.t - b.t).filter(c => c.t <= playhead + 1e-3).pop()?.angle ?? 0; $$('.mc-angle', el).forEach(x => x.classList.toggle('on', Number(x.dataset.ang) === cur)); }
+}
+
+// ---------- gráficos animados e sons ----------
+function textTrackFree(s0, e0) {
+  let tr = P.tracks.filter(t => t.kind === 'text').find(t => !t.locked && !t.clips.some(c => c.start < e0 && c.start + c.dur > s0));
+  if (!tr) { tr = { id: uid(), kind: 'text', name: `Texto ${P.tracks.filter(t => t.kind === 'text').length + 1}`, clips: [] }; P.tracks.unshift(tr); }
+  return tr;
+}
+function addTemplate(tpl) {
+  if (!tpl) return;
+  const items = tpl.build(), grp = items.length > 1 ? uid() : null, t0 = playhead;
+  mutate(() => {
+    sel = new Set();
+    for (const it of items) {
+      const start = r3(t0 + (it.at || 0));
+      const c = { id: uid(), text: it.text, style: structuredClone(it.style), pos: { ...it.pos }, anim: it.anim, animDur: it.animDur, dur: it.dur, start, group: grp };
+      textTrackFree(start, start + it.dur).clips.push(c); sel.add(c.id);
+    }
+  });
+  toast(`${tpl.name} inserido — seleciona cada parte para editar o texto`);
+}
+function insertSfx(aid) {
+  const a = assetById(aid); if (!a) return;
+  const d = a.info?.duration || 1, s0 = playhead, e0 = playhead + d;
+  mutate(() => {
+    let tr = P.tracks.find(t => t.kind === 'audio' && !t.role && !t.locked && /efeito/i.test(t.name) && !t.clips.some(c => c.start < e0 && end(c) > s0))
+      || P.tracks.find(t => t.kind === 'audio' && !t.role && !t.locked && !t.clips.some(c => c.start < e0 && end(c) > s0));
+    if (!tr) { tr = { id: uid(), kind: 'audio', name: 'Efeitos', clips: [] }; P.tracks.push(tr); }
+    const c = { id: uid(), assetId: aid, start: r3(s0), in: 0, out: d, volume: 0.8 }; tr.clips.push(c); sel = new Set([c.id]);
+  });
+}
+
+// ---------- reprodução fluida (render em segundo plano) ----------
+function smoothVideo() {
+  const st = $('#stage', el); let v = $('.pv-video', st);
+  if (!v) { v = document.createElement('video'); v.className = 'pv-video'; v.playsInline = true; st.append(v); }
+  if (v.dataset.src !== pv.url) { v.src = pv.url; v.dataset.src = pv.url; }
+  return v;
+}
+async function ensurePreview() {
+  if (pv.job) return;
+  await saveNow();
+  pv.reqRev = pv.rev || 0;
+  try {
+    const r = await api(`/api/projects/${P.id}/preview-render`, { method: 'POST', body: { project: P } });
+    if (r.ready) { pv.url = r.url; pv.key = r.key; pv.stale = false; }
+    else { pv.job = r.jobId; kickJobs(); $('#smoothBtn', el)?.classList.add('busy'); toast('A preparar a reprodução fluida… (continua a editar)'); }
+  } catch (e) { toast(e.message, true); }
+}
+function toggleSmooth() {
+  pv.on = !pv.on; $('#smoothBtn', el).classList.toggle('on', pv.on);
+  if (pv.on) { if (pv.stale || !pv.url) ensurePreview(); else toast('Reprodução fluida ligada'); }
+  else if (playing) { stop(); play(); }
+}
+
+// ---------- medidores ----------
+const SCOPES = [['wave', 'Forma de onda'], ['parade', 'Parada RGB'], ['vector', 'Vectorscópio'], ['hist', 'Histograma']];
+function renderScopes() {
+  const box = $('#scopes', el); if (!box) return;
+  box.hidden = !scopeMode; if (!scopeMode) return;
+  box.innerHTML = `<div class="sc-tabs">${SCOPES.map(([k, l]) => `<button data-sc="${k}" class="${scopeMode === k ? 'on' : ''}">${l}</button>`).join('')}</div><canvas width="360" height="200"></canvas><div class="sc-stats" aria-live="polite">A medir…</div>`;
+  box.onclick = e => { const b = e.target.closest('[data-sc]'); if (b) { scopeMode = b.dataset.sc; renderScopes(); } };
+  queueScope(true);
+}
+let scopeImg = null;
+function queueScope(now) {
+  if (!scopeMode || playing || !el) return;
+  clearTimeout(scopeT);
+  scopeT = setTimeout(async () => {
+    try {
+      const r = await api(`/api/projects/${P.id}/frame`, { method: 'POST', body: { t: playhead, project: P } });
+      const img = new Image(); img.src = r.url; await img.decode(); scopeImg = img; scopeFromElement(img);
+    } catch { }
+  }, now ? 0 : 450);
+}
+function scopeFromElement(src) {
+  const box = $('#scopes', el); if (!box || box.hidden) return;
+  const w = 256, hh = Math.round(256 * P.height / P.width);
+  const off = scopeFromElement.cv || (scopeFromElement.cv = document.createElement('canvas'));
+  off.width = w; off.height = hh; const g = off.getContext('2d', { willReadFrequently: true });
+  try { g.drawImage(src, 0, 0, w, hh); } catch { return; }
+  const st = drawScope($('canvas', box), g.getImageData(0, 0, w, hh), scopeMode);
+  const pct = v => (v * 100).toFixed(v < 0.01 ? 2 : 1) + '%';
+  const warn = st.low > 0.01 || st.high > 0.01 || st.sat > 0.005;
+  $('.sc-stats', box).innerHTML = `${warn ? '<b class="warn">Fora dos limites de TV</b> · ' : '<b class="ok">Dentro dos limites de TV</b> · '}pretos cortados ${pct(st.low)} · brancos cortados ${pct(st.high)} · saturação excessiva ${pct(st.sat)}${playing ? ' · aproximado' : ''}`;
+}

@@ -24,6 +24,13 @@ export async function mount(el) {
         <label class="field" id="vresRow"><span>Resolução</span><select id="vres"><option value="768P">768P</option><option value="2K">2K</option><option value="480P">480P</option></select></label></div>
         <div class="row"><label class="check" id="vaRow" style="margin:0"><input type="checkbox" id="va" checked> Com som gerado</label><span class="spacer"></span><button class="btn primary" id="vgo">Gerar vídeo</button></div>
         <p class="hint" style="margin:0" id="vhint"></p></div>
+      <div class="panel-box" id="cxBox"><h2 class="sec">Som e vídeo → vídeo (ComfyUI)</h2>
+        <p class="muted" style="margin:0">Efeitos sonoros gerados por IA (ex.: Stable Audio) ou transformação de um vídeo teu (ex.: <b>correção do olhar para a câmara</b> com LivePortrait). Usa os workflows que importaste em Definições.</p>
+        <div class="grid2"><label class="field"><span>Workflow</span><select id="cxw"></select></label>
+        <label class="field" id="cxvRow"><span>Vídeo de entrada</span><select id="cxv">${store.assets.filter(a => a.kind === 'video').map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label></div>
+        <div class="grid3" id="cxRange"><label class="field"><span>Desde (s)</span><input type="number" id="cxi" min="0" step="0.1" placeholder="início"></label><label class="field"><span>Até (s)</span><input type="number" id="cxo" min="0" step="0.1" placeholder="fim"></label><label class="field" id="cxdRow"><span>Duração do som</span><select id="cxd">${[2, 4, 6, 10, 20].map(n => `<option value="${n}" ${n === 4 ? 'selected' : ''}>${n} s</option>`).join('')}</select></label></div>
+        <label class="field"><span id="cxpl">Descrição</span><input type="text" id="cxp" placeholder="ex.: porta de madeira a ranger, passos em gravilha"></label>
+        <div class="row"><span class="hint" id="cxh" style="flex:1"></span><button class="btn primary" id="cxgo">Gerar</button></div></div>
       <div class="panel-box"><h2 class="sec">Gerar imagem</h2>
         <div class="row"><input type="text" id="ip" placeholder="ex.: fundo abstrato laranja e escuro para título" style="flex:1"><select id="is" style="max-width:160px"><option value="illustration">Ilustração</option><option value="animation">Animação</option><option value="sketch">Esboço</option></select><button class="btn" id="igo">Gerar</button></div>
         <p class="hint" style="margin:0" id="ihint"></p></div>
@@ -47,6 +54,24 @@ export async function mount(el) {
     const j = await api('/api/videogen', { method: 'POST', body: { provider, model: provider === 'minimax' ? sub : undefined, workflowId: provider === 'comfy' ? sub : undefined, prompt, seconds: Number($('#vd', el).value), ratio: $('#vimg', el).value ? undefined : $('#vr', el).value, resolution: $('#vres', el).value, audio: $('#va', el).checked, imageId: $('#vimg', el).value || undefined } });
     kickJobs(); toast('A gerar o vídeo — vê o progresso em Tarefas');
     try { await waitJob(j.id); await loadAssets(); toast('Vídeo gerado — está na biblioteca'); } catch (e) { toast(e.message, true); }
+  };
+  // som e vídeo→vídeo
+  const cx = vg.comfy.reachable ? vg.workflows.filter(w => w.kind === 'audio' || w.kind === 'v2v') : [];
+  $('#cxw', el).innerHTML = cx.map(w => `<option value="${w.id}" data-kind="${w.kind}">${w.kind === 'audio' ? 'Som' : 'Vídeo → vídeo'} · ${esc(w.name)}</option>`).join('') || '<option value="">Nenhum workflow de som ou vídeo → vídeo</option>';
+  const syncCx = () => {
+    const k = cx.find(w => w.id === $('#cxw', el).value)?.kind;
+    $('#cxvRow', el).hidden = k !== 'v2v'; $('#cxi', el).parentElement.hidden = $('#cxo', el).parentElement.hidden = k !== 'v2v'; $('#cxdRow', el).hidden = k !== 'audio';
+    $('#cxpl', el).textContent = k === 'v2v' ? 'Indicação (opcional)' : 'Descrição do som';
+    $('#cxh', el).innerHTML = !cx.length ? `${vg.comfy.reachable ? 'O ComfyUI está ligado, mas' : 'Liga o ComfyUI e'} importa um workflow de som ou vídeo → vídeo em <a class="link" href="#/settings">Definições</a>. No workflow, usa <code>{{prompt}}</code>, <code>{{video}}</code> e <code>{{seconds}}</code>.` : k === 'v2v' ? 'O resultado entra na biblioteca como um clip novo; o original fica intacto. Usa um troço curto para testar.' : 'O som entra na biblioteca, pronto a pôr na linha de tempo.';
+  };
+  $('#cxw', el).onchange = syncCx; syncCx(); $('#cxgo', el).disabled = !cx.length;
+  $('#cxgo', el).onclick = async () => {
+    const w = cx.find(x => x.id === $('#cxw', el).value); if (!w) return;
+    const num = v => v === '' ? undefined : Number(v);
+    const body = { provider: 'comfy', workflowId: w.id, prompt: $('#cxp', el).value.trim() };
+    if (w.kind === 'v2v') Object.assign(body, { videoId: $('#cxv', el).value, videoIn: num($('#cxi', el).value), videoOut: num($('#cxo', el).value) });
+    else { if (!body.prompt) return toast('Descreve o som.', true); body.seconds = Number($('#cxd', el).value); }
+    try { const j = await api('/api/videogen', { method: 'POST', body }); kickJobs(); toast('A gerar no ComfyUI — vê o progresso em Tarefas'); await waitJob(j.id); await loadAssets(); toast('Pronto — está na biblioteca'); } catch (e) { toast(e.message, true); }
   };
   $('#st', el).innerHTML = [[st.llm, `Guião: ${st.llm || 'sem modelo'}`], [st.embeddings, st.embeddings ? 'Pesquisa semântica ativa' : 'Sem modelo de embeddings'], [st.any, st.comfyImg ? 'Imagem: ComfyUI' : st.ollama?.length ? `Imagem: ${st.ollama[0]}` : st.apple ? 'Imagem: Apple Image Playground' : 'Sem gerador de imagens'], [vOpts.length, vOpts.length ? `Vídeo: ${vOpts.length} motor(es)` : 'Sem motor de vídeo']].map(([ok, l]) => `<span class="pill ${ok ? 'ok' : ''}">${esc(l)}</span>`).join('');
   $('#ihint', el).innerHTML = st.comfyImg ? 'Gerada no ComfyUI com o primeiro checkpoint instalado. Entra na biblioteca.' : st.any ? 'A imagem entra na biblioteca, pronta a usar no editor.' : st.ollamaUnsupported?.length ? `O modelo <code>${esc(st.ollamaUnsupported[0])}</code> está instalado, mas esta versão do Ollama ainda não gera imagens. Atualiza o Ollama (ollama.com/download) e volta a abrir esta página.` : 'Não há gerador de imagens disponível neste Mac. Ativa a <b>Apple Intelligence</b> (Definições do Sistema → Apple Intelligence e Siri) ou instala um modelo de imagem no Ollama, por exemplo <code>ollama pull x/flux2-klein</code>. Até lá, o vídeo a partir de texto usa só a tua biblioteca.';

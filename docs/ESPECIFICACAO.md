@@ -40,21 +40,22 @@ A publicação depende do destino:
 - Agendar com o computador desligado exige um servidor próprio opcional, onde o trabalho corre.
 - Para canais sem publicação direta, a aplicação gera um pacote com vídeo, capa, texto e legendas.
 
-## Estado atual (v0.4.0)
+## Estado atual (v0.5.0)
 
 | Módulo | Estado | Notas |
 |---|---|---|
 | Importação e biblioteca | ✅ | Lote, pastas vigiadas, ligação por caminho, duplicados, proxies, religação, descrição visual por IA, pesquisa pelo que é dito e pelo que se vê. |
-| Gravação e captura | ✅ | Ecrã/janela/região, webcam, micro, áudio do sistema, agendamento, pausa, contagem, atalho global, desenho em direto, capturas, placas de captura/VHS, **destaque de cliques e atalhos de teclado** (sobreposições editáveis; o texto escrito só com autorização explícita). |
+| Gravação e captura | ✅ | **Teleponto** (segue a voz, espelho, sempre por cima e excluído da captura na app), Ecrã/janela/região, webcam, micro, áudio do sistema, agendamento, pausa, contagem, atalho global, desenho em direto, capturas, placas de captura/VHS, **destaque de cliques e atalhos de teclado** (sobreposições editáveis; o texto escrito só com autorização explícita). |
 | Editor multipista | ✅ | Todas as operações listadas. |
-| Imagem e efeitos | ✅ | Inclui **modos de mistura** (ecrã, multiplicar, sobrepor, luz suave, clarear, escurecer, adicionar, diferença) e **máscaras livres** (elipse, retângulo, retângulo arredondado, forma desenhada à mão, com borda suave e inversão). Fica em falta o seguimento de objetos para gráficos. |
-| Áudio | ✅ | Falta a sincronização automática por forma de onda. |
+| Imagem e efeitos | ✅ | Inclui **modos de mistura** (ecrã, multiplicar, sobrepor, luz suave, clarear, escurecer, adicionar, diferença) e **máscaras livres** (elipse, retângulo, retângulo arredondado, forma desenhada à mão, com borda suave e inversão). Inclui **seguimento de objetos** (Apple Vision) para gráficos e texto, **desfocagem de rostos e objetos seguidos**, **câmara lenta por interpolação**, **medidores de cor**, **HDR** (HLG/PQ, exportação HEVC 10 bits e conversão HDR↔SDR) e **multicâmara**. |
+| Áudio | ✅ | **Sincronização por forma de onda**, **voz de estúdio**, ducking com níveis, **deteção de ritmo e cortes à batida**, **biblioteca de 20 efeitos sonoros** sintetizados localmente. |
 | Transcrição e legendas | ✅ | Inclui **identificação de intervenientes** local (impressão vocal MFCC + tom, agrupamento automático ou pelo número indicado), nomes e cores editáveis, legendas com cor por interveniente. |
 | Recorte automático por IA | ✅ | — |
 | Reenquadramento | ✅ | — |
-| IA criativa e idiomas | 🟡 | **Geração de vídeo com ComfyUI** (local ou na rede, qualquer workflow de vídeo exportado em API format; também imagem com o workflow incluído) e **MiniMax H3 / Hailuo 03** (nuvem, pago: texto→vídeo e imagem→vídeo até 2K, 4–15 s, com som), usáveis também nas cenas do vídeo a partir de texto. Locução, tradução, dobragem, **descrição visual da biblioteca e pesquisa semântica de B-roll**, **vídeo a partir de texto** (guião → narração → cenas da biblioteca ou imagens geradas → projeto editável), **geração de imagem** quando existe um gerador local (modelo de imagem do Ollama ou Apple Image Playground). Não inclui síntese de efeitos sonoros nem correção de contacto visual. A geração de vídeo depende de um ComfyUI com modelos de vídeo ou de uma conta MiniMax. |
+| IA criativa e idiomas | 🟡 | **Geração de vídeo com ComfyUI** (local ou na rede, qualquer workflow de vídeo exportado em API format; também imagem com o workflow incluído) e **MiniMax H3 / Hailuo 03** (nuvem, pago: texto→vídeo e imagem→vídeo até 2K, 4–15 s, com som), usáveis também nas cenas do vídeo a partir de texto. Locução, tradução, dobragem, **descrição visual da biblioteca e pesquisa semântica de B-roll**, **vídeo a partir de texto** (guião → narração → cenas da biblioteca ou imagens geradas → projeto editável), **geração de imagem** quando existe um gerador local (modelo de imagem do Ollama ou Apple Image Playground). Workflows ComfyUI de **som** (efeitos sonoros por IA) e **vídeo → vídeo** (ex.: correção do olhar com LivePortrait); a correção do olhar depende do workflow importado. A geração de vídeo depende de um ComfyUI com modelos de vídeo ou de uma conta MiniMax. |
 | Marca e recursos | ✅ | — |
 | Conversor e utilitários | ✅ | Inclui **DVD-Video** (autoplay, PAL/NTSC), **CD de áudio**, **discos de dados CD/DVD/Blu-ray** em ISO, gravação com o gravador do Mac e **importação de DVD, Blu-ray e CD sem proteção**. |
 | Renderização e exportação | ✅ | — |
 | Publicação e métricas | ⛔ | Fora do âmbito, por decisão. |
 | Equipa e automação | ✅ | **Contas e papéis** (administrador, editor, revisor, visualizador), **espaços de trabalho com subequipas**, acesso opcional pela rede local com login, **estados de revisão** (rascunho, em revisão, alterações pedidas, aprovado), **links de revisão revogáveis** com prazo, comentários com autor e marca temporal, API, CLI, webhooks, versões e registo de atividade com o autor de cada ação. |
+| Fiabilidade | ✅ | Escrita atómica, **cópias de segurança diárias** com restauro, recuperação automática se o estado ficar corrompido, **testes automáticos com CI** no GitHub e **aviso de novas versões**. |

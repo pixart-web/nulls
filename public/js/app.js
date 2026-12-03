@@ -86,7 +86,8 @@ on('jobs', renderJobs);
 on('job:finished', j => {
   if (j.status === 'done') toast(`Concluído: ${j.label}`);
   else toast(`Falhou: ${j.label} — ${j.error || ''}`, true);
-  if (['transcribe', 'autoclip', 'track', 'tts', 'translate', 'removebg', 'proxy', 'diarize', 'imagegen', 'describe', 'storyvideo', 'discimport'].includes(j.type)) loadAssets();
+  if (['transcribe', 'autoclip', 'track', 'tts', 'translate', 'removebg', 'proxy', 'diarize', 'imagegen', 'describe', 'storyvideo', 'discimport', 'objtrack', 'videogen'].includes(j.type)) loadAssets();
+  if (j.type === 'multicam' && j.status === 'done') { loadProjects(); if (j.result.weak?.length) toast(`Sincronização incerta: ${j.result.weak.join(', ')} — confirma a ouvir`, true); go(`#/editor/${j.result.projectId}`); }
 });
 
 // ---------- importação global ----------
@@ -121,3 +122,7 @@ const [status] = await Promise.all([api('/api/status').catch(() => null), loadAs
 store.status = status;
 pollJobs();
 route();
+if (status?.notice?.kind === 'recovered') toast(`O ficheiro de estado estava danificado e foi recuperado da cópia de segurança ${status.notice.from}.`, true);
+if (status?.notice?.kind === 'corrupted') toast('O ficheiro de estado estava danificado e não havia cópias de segurança. Guardei uma cópia do ficheiro danificado na pasta de dados.', true);
+// aviso discreto de nova versão (verifica no máximo a cada 6 horas)
+if (!me.remote) api('/api/update').then(u => { if (u?.available) { const b = $('#rail a[data-v=settings]'); if (b) { b.classList.add('has-update'); b.title = `Nova versão ${u.latest} disponível`; } } }).catch(() => { });

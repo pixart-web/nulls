@@ -46,9 +46,19 @@ export async function mount(el) {
           <div class="row" id="drawTools" hidden><input type="color" id="penC" value="#ff3b30"><button class="btn sm" id="penClear">Limpar desenho</button><span class="muted" style="font-size:12px">desenha sobre a pré-visualização</span></div>
           <button class="btn" id="previewBtn">Pré-visualizar fontes</button>
         </div>
+        <div class="panel-box">
+          <div class="row"><b>Teleponto</b><span class="spacer"></span><button class="btn sm" id="tpOpen">Abrir teleponto</button></div>
+          <textarea id="tpText" rows="5" placeholder="Cola aqui o guião. Abre o teleponto e põe a janela junto à câmara."></textarea>
+          <div class="grid2"><label class="field"><span>Velocidade <b id="tpSv"></b></span><input type="range" id="tpSpeed" min="0.2" max="4" step="0.1"></label>
+          <label class="field"><span>Tamanho do texto</span><input type="range" id="tpSize" min="20" max="120" step="2"></label></div>
+          <label class="check" style="margin:0"><input type="checkbox" id="tpFollow"> Seguir a voz <span class="muted">(só avança enquanto falas)</span></label>
+          <label class="check" style="margin:0"><input type="checkbox" id="tpMirror"> Espelhar <span class="muted">(para vidro de teleponto)</span></label>
+          <label class="check" style="margin:0"><input type="checkbox" id="tpAuto" checked> Começar e parar com a gravação</label>
+          <p class="hint" style="margin:0">${window.nulls?.openPrompter ? 'A janela do teleponto fica sempre por cima e <b>não aparece nas gravações de ecrã</b>. Espaço inicia/pausa; setas mudam a velocidade.' : 'Abre numa janela à parte. No browser a janela pode aparecer na gravação do ecrã; na app para Mac fica escondida das gravações.'}</p>
+        </div>
       </div>
     </div></div>`;
-  bind(el);
+  bind(el); bindPrompter(el);
   await listDevices(el);
   await listSources(el);
   return async () => { if (state !== 'idle') await stopRec(el, true); stopAll(); clearTimeout(schedT); window.nulls?.onRecToggle?.(null); document.removeEventListener('keydown', key); };
@@ -164,17 +174,21 @@ async function beginRec(el, scheduled) {
     if (r.ok) inputOn = true; else toast('Para destacar cliques e teclas, permite o Nulls em Definições do Sistema → Privacidade → Monitorização de entrada e volta a gravar.', true);
   }
   state = 'rec'; t0 = Date.now(); paused = 0; recStart = t0; pauses = [];
+  if ($('#tpAuto', el)?.checked) tp.postMessage({ type: 'play' });
   $('#recBtn', el).textContent = '■ Parar e guardar'; $('#pauseBtn', el).disabled = false; $('#stopBtn', el).disabled = false;
   const badge = h('<div class="rec-badge"><i></i><span>0:00</span></div>'); $('#stage', el).append(badge);
   timerI = setInterval(() => { const t = (state === 'paused' ? pauseAt - t0 - paused : Date.now() - t0 - paused) / 1000; badge.querySelector('span').textContent = fmtT(t); $('#recInfo', el).textContent = state === 'paused' ? 'Em pausa' : 'A gravar…'; }, 250);
 }
 function togglePause(el) {
+  if (state === 'idle') return;
+  if ($('#tpAuto', el)?.checked) tp.postMessage({ type: state === 'rec' ? 'pause' : 'play' });
   if (state === 'rec') { Object.values(recorders).forEach(r => r.pause()); state = 'paused'; pauseAt = Date.now(); $('#pauseBtn', el).textContent = '▶︎ Retomar'; }
   else if (state === 'paused') { Object.values(recorders).forEach(r => r.resume()); pauses.push([pauseAt, Date.now()]); paused += Date.now() - pauseAt; state = 'rec'; $('#pauseBtn', el).textContent = '❚❚ Pausa'; }
 }
 async function stopRec(el, discard) {
   if (state === 'idle') return;
   clearInterval(timerI); state = 'idle';
+  if ($('#tpAuto', el)?.checked) tp.postMessage({ type: 'pause' });
   const stops = Object.entries(recorders).map(([n, r]) => new Promise(res => { r.onstop = res; r.stop(); }));
   await Promise.all(stops);
   $('.rec-badge', el)?.remove();
@@ -236,4 +250,23 @@ async function pickRegion(el) {
   const ok = await modal({ title: 'Região a gravar', width: 820, body, actions: [{ label: 'Ecrã inteiro', value: 'full' }, { label: 'Usar região', primary: true, value: 'ok' }] });
   if (ok === 'ok' && cur && cur.w > 0.05 && cur.h > 0.05) { region = cur; $('#regionInfo', el).textContent = `Região ${Math.round(cur.w * pv.videoWidth)}×${Math.round(cur.h * pv.videoHeight)}`; }
   else if (ok === 'full') { region = null; $('#regionInfo', el).textContent = ''; }
+}
+
+// Teleponto: o guião e as definições ficam guardados; a janela recebe as alterações em direto
+const tp = new BroadcastChannel('nulls-prompter');
+async function bindPrompter(el) {
+  const c = await api('/api/prompter').catch(() => ({ text: '', speed: 1, size: 44, mirror: false, follow: false }));
+  const T = $('#tpText', el), S = $('#tpSpeed', el), Z = $('#tpSize', el), F = $('#tpFollow', el), M = $('#tpMirror', el);
+  T.value = c.text; S.value = c.speed; Z.value = c.size; F.checked = c.follow; M.checked = c.mirror;
+  const cur = () => ({ text: T.value, speed: Number(S.value), size: Number(Z.value), follow: F.checked, mirror: M.checked });
+  const label = () => $('#tpSv', el).textContent = Number(S.value).toFixed(1).replace('.', ',') + '×'; label();
+  let saveT = null;
+  const push = () => { label(); tp.postMessage({ type: 'config', cfg: cur() }); clearTimeout(saveT); saveT = setTimeout(() => api('/api/prompter', { method: 'PUT', body: cur() }).catch(() => { }), 600); };
+  for (const x of [T, S, Z]) x.oninput = push; for (const x of [F, M]) x.onchange = push;
+  tp.onmessage = ({ data: m }) => { if (m.type === 'speed') { S.value = m.speed; label(); } };
+  $('#tpOpen', el).onclick = async () => {
+    await api('/api/prompter', { method: 'PUT', body: cur() }).catch(() => { });
+    if (window.nulls?.openPrompter) await window.nulls.openPrompter();
+    else window.open('/prompter.html', 'nulls-prompter', 'popup,width=900,height=360');
+  };
 }

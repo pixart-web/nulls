@@ -79,6 +79,19 @@ ipcMain.handle('input-stop', (_, sourceId) => {
   try { bounds = JSON.parse(execFileSync(helperPath(), ['bounds', sourceId || 'screen:0:0'], { encoding: 'utf8' })); } catch { }
   return { events: inputEvents, bounds };
 });
+// teleponto: janela sempre por cima e excluída das capturas de ecrã
+let prompterWin = null;
+ipcMain.handle('prompter-open', () => {
+  if (prompterWin) { prompterWin.show(); prompterWin.focus(); return true; }
+  prompterWin = new BrowserWindow({ width: 900, height: 360, minWidth: 420, minHeight: 200, title: 'Teleponto', titleBarStyle: 'hiddenInset', backgroundColor: '#08090a', alwaysOnTop: true, webPreferences: { contextIsolation: true, sandbox: true } });
+  prompterWin.setContentProtection(true);
+  prompterWin.setAlwaysOnTop(true, 'floating'); prompterWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  prompterWin.loadURL(`http://127.0.0.1:${port}/prompter.html`);
+  prompterWin.webContents.on('will-navigate', e => e.preventDefault());
+  prompterWin.on('closed', () => { prompterWin = null; });
+  return true;
+});
+ipcMain.handle('prompter-close', () => { prompterWin?.close(); });
 ipcMain.handle('set-capture-source', (_, id, audio) => { captureSource = id; captureAudio = !!audio; });
 
 app.whenReady().then(async () => {

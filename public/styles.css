@@ -292,3 +292,5 @@ table.list th { color: var(--muted); font-weight: 500; }
 }
 @media (max-width: 820px) { .rv-grid { grid-template-columns: 1fr !important; } }
 .userpill { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+.rail a.has-update { position: relative; }
+.rail a.has-update::after { content: ""; position: absolute; top: 7px; right: 14px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px var(--bg-2, #141518); }

@@ -11,4 +11,6 @@ contextBridge.exposeInMainWorld('nulls', {
   onRecToggle: cb => { recCb = cb; },
   inputStart: () => ipcRenderer.invoke('input-start'),
   inputStop: sourceId => ipcRenderer.invoke('input-stop', sourceId),
+  openPrompter: () => ipcRenderer.invoke('prompter-open'),
+  closePrompter: () => ipcRenderer.invoke('prompter-close'),
 });

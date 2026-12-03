@@ -83,6 +83,14 @@ while (queue.length) {
 const all = [...fs.readdirSync(LIB).map(f => path.join(LIB, f)), ...fs.readdirSync(BIN).map(f => path.join(BIN, f))];
 for (const f of all) sh('codesign', ['--force', '--sign', '-', f]);
 
+// modelo RNNoise para a "voz de estúdio" (arnndn) — ~300 KB, descarregado uma vez
+const RNN = path.join(OUT, 'models', 'cb.rnnn');
+if (!fs.existsSync(RNN)) {
+  fs.mkdirSync(path.dirname(RNN), { recursive: true });
+  try { sh('curl', ['-fsSL', '--max-time', '60', '-o', RNN, 'https://raw.githubusercontent.com/richardpl/arnndn-models/master/cb.rnnn']); console.log('modelo de voz cb.rnnn descarregado'); }
+  catch { fs.rmSync(RNN, { force: true }); console.warn('⚠︎ não consegui descarregar cb.rnnn — a voz de estúdio usa o afftdn'); }
+}
+
 // verificação
 let bad = 0;
 for (const f of all) for (const d of deps(f)) if (d.startsWith('/opt/homebrew') || d.startsWith('/usr/local')) { console.error(`✗ ${path.basename(f)} ainda aponta para ${d}`); bad++; }

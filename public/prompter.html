@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="pt-PT"><head><meta charset="utf-8"><title>Teleponto — Nulls</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #08090a; color: #f2efe9; font: 500 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; overflow: hidden; }
+  #drag { position: fixed; inset: 0 0 auto 0; height: 28px; -webkit-app-region: drag; z-index: 3; }
+  #view { position: absolute; inset: 0; overflow: hidden; }
+  #text { position: absolute; left: 0; right: 0; padding: 0 8%; white-space: pre-wrap; font-weight: 600; letter-spacing: .01em; line-height: 1.32; will-change: transform; }
+  #text.mirror { transform-origin: center; }
+  #line { position: absolute; left: 0; right: 0; top: 38%; height: 0; border-top: 2px solid rgba(255, 106, 26, .55); pointer-events: none; z-index: 2; }
+  #line::before { content: ""; position: absolute; left: 10px; top: -8px; border: 7px solid transparent; border-left: 10px solid #ff6a1a; }
+  .fade { position: absolute; left: 0; right: 0; height: 22%; pointer-events: none; z-index: 1; }
+  .fade.t { top: 0; background: linear-gradient(#08090a, transparent); } .fade.b { bottom: 0; background: linear-gradient(transparent, #08090a); }
+  #bar { position: fixed; left: 50%; bottom: 12px; transform: translateX(-50%); display: flex; gap: 6px; align-items: center; padding: 6px 8px; border-radius: 10px; background: rgba(30, 31, 34, .92); border: 1px solid #2c2d31; z-index: 4; opacity: 0; transition: opacity .2s; font-size: 13px; }
+  body:hover #bar, #bar:focus-within { opacity: 1; }
+  #bar button { all: unset; cursor: pointer; padding: 5px 10px; border-radius: 7px; background: #2a2b2f; } #bar button:hover { background: #3a3b40; }
+  #bar .on { background: #ff6a1a; color: #120800; }
+  #lvl { width: 46px; height: 5px; border-radius: 3px; background: #2a2b2f; overflow: hidden; } #lvl i { display: block; height: 100%; width: 0; background: #ff6a1a; }
+  #empty[hidden], #lvl[hidden] { display: none; }
+  #empty { position: absolute; inset: 0; display: grid; place-items: center; color: #6c6b68; text-align: center; padding: 30px; }
+</style></head>
+<body>
+<div id="drag"></div>
+<div id="view"><div class="fade t"></div><div id="line"></div><div id="text"></div><div class="fade b"></div><div id="empty" hidden>Escreve o guião em Gravar → Teleponto.</div></div>
+<div id="bar"><button id="play" title="Espaço">▶ Iniciar</button><button id="back" title="Seta para cima">⤒</button><button id="slow" title="Seta para a esquerda">−</button><span id="spd">1,0×</span><button id="fast" title="Seta para a direita">+</button><button id="follow" title="Só avança enquanto falas">Seguir a voz</button><span id="lvl" hidden><i></i></span></div>
+<script type="module" src="/js/prompter.js"></script>
+</body></html>

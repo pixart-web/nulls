@@ -83,7 +83,7 @@ function renderPanel(el) {
     <section><span class="sec">Limpeza e nitidez</span>${slider(['denoise', 'Redução de ruído', 0, 10, 0.1, 'n'])}${seg('denoiseMode', [['quality', 'Máxima qualidade'], ['fast', 'Rápido']], st.denoiseMode)}<div style="height:10px"></div>${slider(['sharpen', 'Nitidez', 0, 10, 0.1, 'n'])}
       <label class="check"><input type="checkbox" data-c="deband" ${st.deband ? 'checked' : ''}> Remover banding</label><label class="check"><input type="checkbox" data-c="stabilize" ${st.stabilize ? 'checked' : ''}> Estabilizar imagem tremida</label>${i.interlaced ? `<label class="check"><input type="checkbox" data-c="deinterlace" ${st.deinterlace ? 'checked' : ''}> Desentrelaçar</label>` : ''}</section>
     <section><span class="sec">Movimento</span>${seg('fps', [['source', 'Original'], ['50', '50 fps'], ['60', '60 fps']], st.fps)}<p class="hint">Interpolação para movimento mais fluido (render mais lento).</p></section>
-    ${i.audio ? `<section><span class="sec">Áudio</span><label class="check"><input type="checkbox" id="ae" ${st.audio.enhance ? 'checked' : ''}> Limpar ruído e equilibrar voz</label>${seg('loud', [['-23', 'TV −23'], ['-16', 'Podcast'], ['-14', 'Redes']], st.audio.target)}</section>` : ''}
+    ${i.audio ? `<section><span class="sec">Áudio</span><label class="check"><input type="checkbox" id="as" ${st.audio.studio ? 'checked' : ''}> <b>Voz de estúdio</b> (IA: remove ruído, eco e sibilantes)</label><label class="check"><input type="checkbox" id="ae" ${st.audio.enhance ? 'checked' : ''} ${st.audio.studio ? 'disabled' : ''}> Limpar ruído e equilibrar voz (simples)</label>${seg('loud', [['-23', 'TV −23'], ['-16', 'Podcast'], ['-14', 'Redes']], st.audio.target)}</section>` : ''}
     <section><span class="sec">Exportar</span><div class="seg col" data-seg="codec">${[['h264', 'H.264 MP4', 'Universal'], ['hevc', 'HEVC 10-bit', 'Menor ficheiro'], ['prores', 'ProRes 422 HQ', 'Master para TV / edição']].map(([v, l, s]) => `<button data-v="${v}" class="${st.codec === v ? 'on' : ''}"><b>${l}</b><small>${s}</small></button>`).join('')}</div></section>`;
   const p = $('#panel', el);
   p.oninput = e => { const k = e.target.dataset.k; if (!k) return; st[k] = Number(e.target.value); e.target.parentElement.querySelector('.lab span:last-child').textContent = fmtV(st[k], e.target.dataset.f); schedule(el); };
@@ -91,6 +91,7 @@ function renderPanel(el) {
     const c = e.target.dataset.c; if (c) { st[c] = e.target.checked; schedule(el); }
     if (e.target.id === 'wb') { st.wbR = e.target.checked ? an.recommended.wbR : 0; st.wbB = e.target.checked ? an.recommended.wbB : 0; schedule(el); }
     if (e.target.id === 'ae') st.audio.enhance = e.target.checked;
+    if (e.target.id === 'as') { st.audio.studio = e.target.checked; renderPanel(el); }
   };
   p.onclick = e => {
     if (e.target.id === 'auto') { st = structuredClone(an.recommended); renderPanel(el); schedule(el); return toast('Valores automáticos repostos'); }

@@ -20,9 +20,16 @@ import os from 'node:os';
 import { getMinimaxKey, setMinimaxKey, MINIMAX_MODELS, minimaxGenerate, comfyStatus, comfyGenerate, analyseWorkflow, defaultImageWorkflow, nearestRatio } from './lib/videogen.js';
 import { generatorStatus, generateImage, describeImage, embed, cosine, assetText, writeScript } from './lib/generate.js';
 import { hasDvdauthor, driveStatus, makeDVD, makeAudioCD, makeDataDisc, burn, scanVolumes, dvdTitles, ripDVDTitle, blurayMain } from './lib/disc.js';
+import { syncOffset, detectBeats } from './lib/dsp.js';
+import { rebuildProgram } from './public/js/shared/multicam.js';
+import { createBackup, listBackups, restoreBackup, dailyBackup, loadState, writeAtomic } from './lib/backup.js';
+import { SFX, ensureSfx } from './lib/sfx.js';
+import { hasVoiceModel } from './lib/pipeline.js';
+import { HDR_TAGS } from './lib/hdr.js';
 import { OWNER, ROLES, hashPassword, checkPassword, token, publicUser, parseCookies, workspaceRole, projectRole, atLeast, routeNeed } from './lib/team.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 const PORT = process.env.PORT != null ? Number(process.env.PORT) : 4420;
 // Na app desktop os dados vão para ~/Library/Application Support/Nulls - Video Editor (o .app é só de leitura)
 const DATA = process.env.NULLS_DATA || path.join(ROOT, 'data');
@@ -33,7 +40,10 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 
 // ---------- estado ----------
 let state = { assets: {}, projects: {}, jobs: {}, brands: {}, settings: {}, audit: [], users: {}, workspaces: {}, shares: {}, sessions: {} };
-try { state = { ...state, ...JSON.parse(fs.readFileSync(STATE, 'utf8')) }; } catch { }
+const loaded = loadState(DATA);
+if (loaded.state) state = { ...state, ...loaded.state };
+if (loaded.recoveredFrom) console.warn(`state.json estava corrompido — recuperado da cópia ${loaded.recoveredFrom}`);
+const startupNotice = loaded.recoveredFrom ? { kind: 'recovered', from: loaded.recoveredFrom } : loaded.corrupted ? { kind: 'corrupted', file: loaded.corrupted } : null;
 if (state.clips) { // migração da v0.2 (clips → assets)
   for (const c of Object.values(state.clips)) state.assets[c.id] = { ...c, kind: 'video', enhance: c.analysis, analysis: undefined, status: 'ready' };
   delete state.clips;
@@ -45,7 +55,7 @@ state.settings.comfyUrl ||= 'http://127.0.0.1:8188';
 for (const [t, se] of Object.entries(state.sessions)) if (se.exp < Date.now()) delete state.sessions[t];
 for (const j of Object.values(state.jobs)) if (j.status === 'running' || j.status === 'queued') { j.status = 'failed'; j.error = 'Interrompido (app reiniciada)'; }
 let saveT;
-const save = () => { clearTimeout(saveT); saveT = setTimeout(() => fs.writeFileSync(STATE, JSON.stringify(state)), 250); };
+const save = () => { clearTimeout(saveT); saveT = setTimeout(() => writeAtomic(STATE, JSON.stringify(state)), 250); };
 const id = () => crypto.randomBytes(6).toString('hex');
 const okId = s => /^[a-f0-9]{12}$/.test(s);
 let currentUser = null; // utilizador do pedido em curso (só para o registo)
@@ -131,7 +141,7 @@ async function importFile(file, { name, linked = false, source = 'import', folde
 function assetFile(a) { return a.proxy && fs.existsSync(a.proxy) ? a.proxy : a.path; }
 const pubAsset = a => {
   const { path: p, proxy, hash, ...rest } = a;
-  return { ...rest, missing: !fs.existsSync(p), hasProxy: !!proxy, hasTranscript: !!a.transcript, transcript: undefined, track: undefined, autoclips: a.autoclips ? { ...a.autoclips } : undefined, hasTrack: !!a.track, location: a.linked ? p : null, emb: undefined, embText: undefined };
+  return { ...rest, missing: !fs.existsSync(p), hasProxy: !!proxy, hasTranscript: !!a.transcript, transcript: undefined, track: undefined, autoclips: a.autoclips ? { ...a.autoclips } : undefined, hasTrack: !!a.track, objTracks: a.objTracks ? Object.entries(a.objTracks).map(([k, v]) => ({ id: k, name: v.name, t0: v.t0, t1: v.t1, n: v.samples.length })) : undefined, beats: undefined, hasBeats: !!a.beats, bpm: a.beats?.bpm, location: a.linked ? p : null, emb: undefined, embText: undefined };
 };
 function relinkSearch(a, folder, depth = 0) {
   if (depth > 6) return null;
@@ -187,7 +197,7 @@ function newProject({ name = 'Projeto sem título', width = 1920, height = 1080,
 }
 function saveProject(p, snapshot = false) {
   p.updatedAt = Date.now();
-  fs.writeFileSync(projFile(p.id), JSON.stringify(p));
+  writeAtomic(projFile(p.id), JSON.stringify(p));
   const vdir = path.join(DIRS.projects, p.id); fs.mkdirSync(vdir, { recursive: true });
   const vs = fs.readdirSync(vdir).sort();
   const last = vs.length ? Number(vs[vs.length - 1].slice(2, -5)) : 0;
@@ -389,13 +399,19 @@ async function runVideoGen(params, { signal, progress }) {
     r = await minimaxGenerate({ prompt: params.prompt, model: params.model, resolution: params.resolution, duration: params.seconds, ratio: params.ratio, audio: params.audio, firstFrame: params.imageId ? await frameOf(params.imageId) : null, lastFrame: params.lastImageId ? await frameOf(params.lastImageId) : null }, { onProgress: progress, signal, outDir });
   } else {
     const wf = comfyWorkflow(params.workflowId); if (!wf) throw new Error('Escolhe um workflow do ComfyUI.');
-    r = await comfyGenerate({ prompt: params.prompt, negative: params.negative, width: W, height: H, seconds: params.seconds, fps: params.fps, image: params.imageId ? await frameOf(params.imageId) : null, ckpt: params.ckpt, wantVideo: wf.kind === 'video' }, { url: state.settings.comfyUrl, workflow: wf, onProgress: progress, signal, outDir });
+    let video = null;
+    if (params.videoId) { // vídeo de entrada (ex.: correção do olhar), opcionalmente só um troço
+      const va = getAsset(params.videoId); if (!va) throw new Error('Vídeo de entrada não encontrado');
+      video = va.path;
+      if (params.videoIn != null || params.videoOut != null) { video = path.join(DIRS.tmp, `v2v-${id()}.mp4`); await run(BIN.ffmpeg, ['-y', '-v', 'error', '-ss', String(params.videoIn || 0), '-i', va.path, '-t', String(Math.max(0.5, (params.videoOut ?? va.info.duration) - (params.videoIn || 0))), '-c:v', 'libx264', '-crf', '16', '-c:a', 'aac', video]); }
+    }
+    r = await comfyGenerate({ prompt: params.prompt || '', negative: params.negative, width: W, height: H, seconds: params.seconds, fps: params.fps, image: params.imageId ? await frameOf(params.imageId) : null, video, ckpt: params.ckpt, wantVideo: wf.kind === 'video' || wf.kind === 'v2v', wantAudio: wf.kind === 'audio' }, { url: state.settings.comfyUrl, workflow: wf, onProgress: progress, signal, outDir });
   }
-  const a = await importFile(r.file, { name: `${String(params.prompt).slice(0, 50).replace(/[\/\\:]/g, '-')}${path.extname(r.file)}`, source: 'ai' });
+  const a = await importFile(r.file, { name: `${String(params.prompt || getAsset(params.videoId)?.name || 'ComfyUI').slice(0, 50).replace(/[\/\\:]/g, '-')}${path.extname(r.file)}`, source: 'ai' });
   a.description = params.prompt; a.tags = ['gerado por IA', r.engine]; save();
   void assetPath; return { assetId: a.id, engine: r.engine };
 }
-runners.videogen = async (job, ctx) => { const res = await runVideoGen(job.params, ctx); audit('videogen', `${res.engine}: ${job.params.prompt.slice(0, 60)}`); return res; };
+runners.videogen = async (job, ctx) => { const res = await runVideoGen(job.params, ctx); audit('videogen', `${res.engine}: ${String(job.params.prompt || 'vídeo→vídeo').slice(0, 60)}`); return res; };
 
 runners.diarize = async (job, { signal, progress }) => {
   const a = getAsset(job.assetId);
@@ -426,6 +442,8 @@ runners.autoclip = async (job, { signal, progress }) => {
 runners.export = async (job, { signal, progress }) => {
   const p = loadProject(job.projectId);
   const preset = job.params.preset || {};
+  if (preset.hdr !== undefined) p.hdr = HDR_TAGS[preset.hdr] ? preset.hdr : null;
+  if (p.hdr && preset.codec !== 'prores') preset.codec = 'hevc';
   const ext = CODECS[preset.codec || 'h264']?.ext || 'mp4';
   const out = path.join(DIRS.outputs, `${job.id}.${ext}`);
   const c = await buildComposition(p, getAsset, { out, cacheDir: path.join(DIRS.cache, 'proj-' + p.id), preset });
@@ -629,7 +647,7 @@ const route = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' 
 
 // --- sistema
 route('GET', '/api/status', () => ({
-  version: '0.4.0', ffmpeg: path.isAbsolute(BIN.ffmpeg) ? 'embutido' : 'sistema', whisper: !!modelPath(), whisperModel: modelPath() ? path.basename(modelPath()) : null,
+  version: VERSION, voiceModel: hasVoiceModel(), notice: startupNotice, ffmpeg: path.isAbsolute(BIN.ffmpeg) ? 'embutido' : 'sistema', whisper: !!modelPath(), whisperModel: modelPath() ? path.basename(modelPath()) : null,
   helper: path.isAbsolute(BIN.helper), presets: presetList(), captionStyles: Object.keys(CAPTION_STYLES), dataDir: DATA,
 }));
 route('GET', '/api/llm', async () => ({ model: await ollamaModel(state.settings.llmModel) }));
@@ -966,14 +984,17 @@ route('POST', '/api/ai/story', async req => { const b = await readJson(req); if 
 route('GET', '/api/videogen/status', async () => ({ comfy: { url: state.settings.comfyUrl, ...(await comfyStatus(state.settings.comfyUrl)) }, minimax: { hasKey: !!(await getMinimaxKey()), models: Object.entries(MINIMAX_MODELS).map(([id, m]) => ({ id, ...m })) },
   workflows: [DEFAULT_IMG_WF, ...Object.values(state.comfyWorkflows)].map(w => ({ id: w.id, name: w.name, kind: w.kind, placeholders: w.placeholders, autoPrompt: w.autoPrompt, nodes: w.nodes?.length })) }));
 route('PUT', '/api/videogen/minimax-key', async req => { const { key } = await readJson(req); const k = String(key || '').trim(); if (k && k.length < 20) return [400, { error: 'Essa chave parece incompleta.' }]; await setMinimaxKey(k || null); audit('minimax-key', k ? 'guardada' : 'removida'); return { hasKey: !!k }; });
-route('POST', '/api/videogen/workflows', async req => { const b = await readJson(req); try { const a = analyseWorkflow(b.json); const w = { id: id(), name: String(b.name || 'Workflow').slice(0, 60), kind: b.kind === 'image' ? 'image' : 'video', ...a, createdAt: Date.now() }; state.comfyWorkflows[w.id] = w; save(); audit('comfy-workflow', w.name); return { id: w.id, name: w.name, kind: w.kind, placeholders: w.placeholders, autoPrompt: w.autoPrompt }; } catch (e) { return [400, { error: e.message }]; } });
+route('POST', '/api/videogen/workflows', async req => { const b = await readJson(req); try { const a = analyseWorkflow(b.json); const w = { id: id(), name: String(b.name || 'Workflow').slice(0, 60), kind: ['image', 'audio', 'v2v'].includes(b.kind) ? b.kind : 'video', ...a, createdAt: Date.now() }; state.comfyWorkflows[w.id] = w; save(); audit('comfy-workflow', w.name); return { id: w.id, name: w.name, kind: w.kind, placeholders: w.placeholders, autoPrompt: w.autoPrompt }; } catch (e) { return [400, { error: e.message }]; } });
 route('DELETE', '/api/videogen/workflows/:id', (_, { id: wid }) => { delete state.comfyWorkflows[wid]; save(); return { ok: true }; });
 route('POST', '/api/videogen', async req => {
-  const b = await readJson(req); if (!String(b.prompt || '').trim()) return [400, { error: 'Descreve o vídeo' }];
+  const b = await readJson(req); b.prompt = String(b.prompt || '');
+  const wfk = b.provider !== 'minimax' ? comfyWorkflow(b.workflowId)?.kind : null;
+  if (wfk === 'v2v' && !getAsset(b.videoId)) return [400, { error: 'Escolhe o vídeo de entrada.' }];
+  if (wfk !== 'v2v' && !b.prompt.trim()) return [400, { error: wfk === 'audio' ? 'Descreve o som' : 'Descreve o vídeo' }];
   if (b.provider === 'minimax' && !(await getMinimaxKey())) return [400, { error: 'Guarda primeiro a chave da API da MiniMax em Definições.' }];
   if (b.provider !== 'minimax' && !comfyWorkflow(b.workflowId)) return [400, { error: 'Escolhe um workflow do ComfyUI.' }];
   if (b.imageId && !b.ratio) { const a = getAsset(b.imageId); if (a?.info?.width) b.ratio = nearestRatio(a.info.displayWidth, a.info.height); }
-  return addJob('videogen', `Gerar vídeo (${b.provider === 'minimax' ? b.model || 'MiniMax-H3' : 'ComfyUI'}) · ${b.prompt.slice(0, 30)}`, {}, b);
+  return addJob('videogen', `${wfk === 'audio' ? 'Gerar som' : wfk === 'v2v' ? 'Vídeo → vídeo' : 'Gerar vídeo'} (${b.provider === 'minimax' ? b.model || 'MiniMax-H3' : 'ComfyUI'}) · ${(b.prompt || getAsset(b.videoId)?.name || '').slice(0, 30)}`, {}, b);
 });
 
 // --- discos
@@ -1027,6 +1048,162 @@ async function handle(req, res, remote) {
     if (!res.headersSent) send(res, 500, { error: e.message });
   }
 }
+
+// ---------- áudio avançado: sincronização, ritmo ----------
+route('POST', '/api/sync', async req => {
+  const b = await readJson(req); const A = getAsset(b.refId), B = getAsset(b.otherId);
+  if (!A?.info?.audio || !B?.info?.audio) return [400, { error: 'Os dois ficheiros precisam de ter som.' }];
+  const r = await syncOffset(A.path, B.path, { maxSeconds: 900 });
+  audit('sync', `${B.name} → ${A.name}: ${r.offset}s`);
+  return r;
+});
+route('POST', '/api/assets/:id/beats', async (_, { id: aid }) => {
+  const a = getAsset(aid); if (!a?.info?.audio) return [400, { error: 'Este ficheiro não tem som.' }];
+  if (!a.beats) { try { a.beats = await detectBeats(a.path); } catch (e) { return [400, { error: e.message }]; } save(); }
+  return a.beats;
+});
+
+// ---------- seguimento de objetos (Vision) ----------
+route('POST', '/api/assets/:id/objtrack', async (req, { id: aid }) => {
+  const a = getAsset(aid); if (a?.kind !== 'video') return [400, { error: 'Só em vídeos.' }];
+  const b = await readJson(req); const bx = b.box || {};
+  if (![bx.x, bx.y, bx.w, bx.h].every(Number.isFinite) || bx.w < 0.01 || bx.h < 0.01) return [400, { error: 'Desenha uma caixa à volta do objeto.' }];
+  return addJob('objtrack', `Seguir objeto · ${a.name}`, { assetId: aid }, { t0: Math.max(0, Number(b.t0) || 0), t1: Math.min(a.info.duration, Number(b.t1) || a.info.duration), box: bx, name: String(b.name || 'Objeto').slice(0, 40) });
+});
+route('GET', '/api/assets/:id/objtrack/:tid', (_, { id: aid, tid }) => getAsset(aid)?.objTracks?.[tid] || [404, { error: 'não encontrado' }]);
+route('DELETE', '/api/assets/:id/objtrack/:tid', (_, { id: aid, tid }) => { const a = getAsset(aid); if (a?.objTracks) delete a.objTracks[tid]; save(); return { ok: true }; });
+runners.objtrack = async (job, { signal, progress }) => {
+  const a = getAsset(job.assetId); const { t0, t1, box } = job.params;
+  const rate = Math.min(15, Math.max(5, Math.round(a.info.fps / 2)));
+  const json = await new Promise((resolve, reject) => {
+    const p = spawn(BIN.helper, ['trackobj', a.path, String(t0), String(t1), String(box.x), String(box.y), String(box.w), String(box.h), String(rate)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    signal.addEventListener('abort', () => p.kill('SIGKILL'));
+    p.stdout.on('data', d => out += d);
+    p.stderr.on('data', d => { err += d; const m = String(d).match(/p ([\d.]+)/g); if (m) progress(Number(m[m.length - 1].slice(2))); });
+    p.on('error', reject);
+    p.on('close', c => c === 0 ? resolve(out) : reject(new Error('Seguimento falhou: ' + err.replace(/p [\d.]+\n/g, '').slice(0, 300))));
+  });
+  const { samples } = JSON.parse(json);
+  if (samples.length < 2) throw new Error('Não consegui seguir o objeto. Experimenta uma caixa mais justa à volta de algo com textura.');
+  const tid = id(); (a.objTracks ||= {})[tid] = { name: job.params.name, t0, t1: samples[samples.length - 1].t, samples, createdAt: Date.now() };
+  save(); audit('objtrack', `${a.name}: ${job.params.name}`);
+  const lost = samples[samples.length - 1].t < t1 - 0.5;
+  return { trackId: tid, samples: samples.length, until: samples[samples.length - 1].t, lost };
+};
+
+// ---------- multicâmara ----------
+route('POST', '/api/multicam', async req => {
+  const b = await readJson(req); const list = (b.assetIds || []).map(getAsset).filter(Boolean);
+  if (list.filter(a => a.kind === 'video').length < 2) return [400, { error: 'Escolhe pelo menos dois vídeos (ângulos).' }];
+  if (!list.some(a => a.info?.audio)) return [400, { error: 'Pelo menos um ficheiro tem de ter som para sincronizar.' }];
+  return addJob('multicam', `Multicâmara · ${list.length} ficheiros`, {}, { assetIds: list.map(a => a.id), audioId: b.audioId || null, name: b.name || 'Multicâmara' });
+});
+runners.multicam = async (job, { signal, progress }) => {
+  const list = job.params.assetIds.map(getAsset).filter(Boolean);
+  // referência: o áudio escolhido; senão um ficheiro só de áudio (gravador externo); senão o primeiro vídeo com som
+  const ref = getAsset(job.params.audioId) || list.find(a => a.kind === 'audio') || list.find(a => a.info?.audio);
+  const offsets = new Map([[ref.id, { offset: 0, confidence: 1 }]]);
+  let i = 0;
+  for (const a of list) {
+    if (a.id === ref.id) continue;
+    if (!a.info?.audio) { offsets.set(a.id, { offset: 0, confidence: 0 }); continue; }
+    const r = await syncOffset(ref.path, a.path, { maxSeconds: 900, signal });
+    offsets.set(a.id, r); progress(++i / list.length * 0.9);
+  }
+  // offset de cada ficheiro na linha de tempo: o instante t de A ↔ t + off na referência
+  const minOff = Math.min(...[...offsets.values()].map(o => o.offset));
+  const angles = list.filter(a => a.kind === 'video').map((a, k) => ({ assetId: a.id, offset: Math.round((offsets.get(a.id).offset - minOff) * 1000) / 1000, dur: a.info.duration, name: `Câmara ${k + 1}`, confidence: offsets.get(a.id).confidence }));
+  const v0 = getAsset(angles[0].assetId).info, vertical = v0.height > v0.displayWidth;
+  const p = newProject({ name: job.params.name, width: vertical ? 1080 : 1920, height: vertical ? 1920 : 1080, fps: Math.round(v0.fps) >= 50 ? 50 : Math.round(v0.fps) === 25 ? 25 : 30 });
+  p.tracks = [
+    { id: id(), kind: 'video', name: 'Programa (multicâmara)', multicam: true, clips: [] },
+    { id: id(), kind: 'video', name: 'Vídeo 2', clips: [] },
+    { id: id(), kind: 'text', name: 'Texto', clips: [] },
+    { id: id(), kind: 'audio', name: 'Som principal', clips: ref.info?.audio ? [{ id: id(), assetId: ref.id, start: Math.round((offsets.get(ref.id).offset - minOff) * 1000) / 1000, in: 0, out: ref.info.duration }] : [] },
+    { id: id(), kind: 'audio', name: 'Música', role: 'music', clips: [] },
+  ];
+  p.multicam = { angles, audioAssetId: ref.id, cuts: [{ t: 0, angle: 0 }], speakerAngles: {}, wide: null };
+  rebuildProgram(p); saveProject(p, true); audit('multicam', `${p.name}: ${angles.length} ângulos`);
+  return { projectId: p.id, angles: angles.map(a => ({ name: a.name, offset: a.offset, confidence: Math.round(a.confidence * 100) / 100 })), weak: angles.filter(a => a.confidence < 0.25).map(a => a.name) };
+};
+
+// ---------- pré-visualização renderizada (reprodução fluida, codificação por hardware) ----------
+const previewKey = p => crypto.createHash('sha1').update(JSON.stringify({ ...p, name: 0, updatedAt: 0, comments: 0, markers: 0, reviewLog: 0, status: 0 })).digest('hex').slice(0, 16);
+route('POST', '/api/projects/:id/preview-render', async (req, { id: pid }) => {
+  const b = await readJson(req); const p = b.project || loadProject(pid); const key = previewKey(p);
+  const name = `pv-${pid}-${key}.mp4`;
+  if (fs.existsSync(path.join(DIRS.previews, name))) return { ready: true, url: `/files/previews/${name}`, key };
+  const running = Object.values(state.jobs).find(j => j.type === 'previewrender' && j.params.key === key && ['queued', 'running'].includes(j.status));
+  if (running) return { ready: false, jobId: running.id, key };
+  const j = addJob('previewrender', `Pré-visualização · ${p.name}`, { projectId: pid }, { key, project: p });
+  return { ready: false, jobId: j.id, key };
+});
+runners.previewrender = async (job, { signal, progress }) => {
+  const p = job.params.project, pid = job.projectId;
+  const out = path.join(DIRS.previews, `pv-${pid}-${job.params.key}.mp4`), tmp = out.replace('.mp4', '.part.mp4');
+  const c = await buildComposition({ ...p, hdr: null }, getAsset, { out: tmp, cacheDir: path.join(DIRS.cache, 'proj-' + pid), preset: { height: Math.min(p.height, p.width > p.height ? 540 : 960), loudness: -16 }, fast: true });
+  await ffmpeg(c.args, { duration: c.duration, onProgress: progress, signal });
+  fs.renameSync(tmp, out);
+  for (const f of fs.readdirSync(DIRS.previews).filter(f => f.startsWith(`pv-${pid}-`) && f !== path.basename(out)).slice(0, -2)) fs.rmSync(path.join(DIRS.previews, f), { force: true });
+  delete job.params.project; // não guardar o projeto inteiro no histórico de tarefas
+  return { url: `/files/previews/${path.basename(out)}`, key: job.params.key };
+};
+
+// ---------- efeitos sonoros ----------
+const SFX_DIR = path.join(DATA, 'sfx');
+route('GET', '/api/sfx', () => SFX.map(({ id: sid, name, cat, d }) => ({ id: sid, name, cat, dur: d, imported: Object.values(state.assets).find(a => a.sfx === sid && a.status !== 'deleted')?.id || null })));
+route('GET', '/api/sfx/:sid/audio', async (_, { sid }, req, res) => { serveFile(req, res, await ensureSfx(SFX_DIR, sid)); });
+route('POST', '/api/sfx/:sid/import', async (_, { sid }) => {
+  const ex = Object.values(state.assets).find(a => a.sfx === sid && a.status !== 'deleted'); if (ex) return pubAsset(ex);
+  const f = await ensureSfx(SFX_DIR, sid); const meta = SFX.find(x => x.id === sid);
+  const dest = path.join(DIRS.media, `sfx-${sid}.wav`); fs.copyFileSync(f, dest);
+  const a = await importFile(dest, { name: `${meta.name}.wav`, source: 'sfx' }); a.sfx = sid; a.tags = ['efeito sonoro', meta.cat]; save();
+  return pubAsset(a);
+});
+
+// ---------- teleponto ----------
+route('GET', '/api/prompter', () => state.prompter || { text: '', speed: 1, size: 44, mirror: false, follow: false });
+route('PUT', '/api/prompter', async req => { const b = await readJson(req); state.prompter = { text: String(b.text || '').slice(0, 100000), speed: Math.min(4, Math.max(0.2, Number(b.speed) || 1)), size: Math.min(120, Math.max(20, Number(b.size) || 44)), mirror: !!b.mirror, follow: !!b.follow }; save(); return state.prompter; });
+
+// ---------- cópias de segurança ----------
+route('GET', '/api/backups', () => listBackups(DATA));
+route('POST', '/api/backups', () => { clearTimeout(saveT); writeAtomic(STATE, JSON.stringify(state)); const n = createBackup(DATA, 'manual'); audit('backup', n); return { name: n }; });
+route('POST', '/api/backups/:name/restore', (_, { name }) => {
+  clearTimeout(saveT); writeAtomic(STATE, JSON.stringify(state));
+  restoreBackup(DATA, name);
+  const fresh = JSON.parse(fs.readFileSync(STATE, 'utf8'));
+  for (const k of Object.keys(state)) if (!['jobs', 'sessions'].includes(k)) delete state[k];
+  Object.assign(state, { ...fresh, jobs: state.jobs, sessions: state.sessions });
+  for (const k of ['users', 'workspaces', 'shares', 'comfyWorkflows', 'assets', 'projects', 'brands']) state[k] ||= {};
+  state.audit ||= [];
+  audit('restore-backup', name); save();
+  return { ok: true };
+});
+setTimeout(() => { try { clearTimeout(saveT); writeAtomic(STATE, JSON.stringify(state)); dailyBackup(DATA); } catch (e) { console.error('cópia de segurança:', e.message); } }, 15000).unref();
+setInterval(() => { try { dailyBackup(DATA); } catch { } }, 3600e3).unref();
+
+// ---------- atualizações (GitHub Releases) ----------
+const UPDATE_REPO = 'pixart-web/nulls';
+const vnum = v => String(v).replace(/^v/, '').split('.').map(Number);
+const newer = (a, b) => { const x = vnum(a), y = vnum(b); for (let i = 0; i < 3; i++) { if ((x[i] || 0) > (y[i] || 0)) return true; if ((x[i] || 0) < (y[i] || 0)) return false; } return false; };
+let updateCache = null;
+route('GET', '/api/update', async req => {
+  const force = new URL(req.url, 'http://x').searchParams.has('force');
+  if (!force && updateCache && Date.now() - updateCache.at < 6 * 3600e3) return updateCache.data;
+  let data;
+  try {
+    const r = await fetch(`https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'nulls-video-editor' }, signal: AbortSignal.timeout(8000) });
+    if (r.status === 404) data = { current: VERSION, latest: null, available: false, note: 'Ainda não há versões publicadas.' };
+    else if (!r.ok) throw new Error(`GitHub respondeu ${r.status}`);
+    else {
+      const j = await r.json(); const dmg = (j.assets || []).find(x => /\.dmg$/i.test(x.name));
+      data = { current: VERSION, latest: j.tag_name.replace(/^v/, ''), available: newer(j.tag_name, VERSION), notes: String(j.body || '').slice(0, 4000), page: j.html_url, dmg: dmg ? { name: dmg.name, url: dmg.browser_download_url, size: dmg.size } : null, publishedAt: j.published_at };
+    }
+  } catch (e) { data = { current: VERSION, error: `Não consegui verificar: ${e.message}` }; }
+  updateCache = { at: Date.now(), data }; return data;
+});
+
 const server = http.createServer((req, res) => handle(req, res, false));
 server.requestTimeout = 0;
 // acesso opcional pela rede local (equipa): servidor separado, sempre com autenticação

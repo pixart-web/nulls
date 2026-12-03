@@ -2,6 +2,7 @@
 //   nulls-helper text   < specs.json        → desenha títulos/legendas em PNG com alfa (CoreText)
 //   nulls-helper track  <video> [amostras/s] → rostos + zona de interesse por instante (Vision), JSON no stdout
 //   nulls-helper mask   <imagem> <saida.png> → máscara de pessoa (remoção de fundo, Vision)
+//   nulls-helper trackobj <video> <t0> <t1> <x> <y> <w> <h> [amostras/s] → percurso de um objeto (Vision)
 import Foundation
 import AppKit
 import CoreText
@@ -168,6 +169,42 @@ func track(_ file: String, _ rate: Double) {
     FileHandle.standardOutput.write(json)
 }
 
+// ---------------- TRACKOBJ (seguimento de um objeto escolhido, Vision) ----------------
+// trackobj <video> <inicio> <fim> <x> <y> <w> <h> [amostras/s]  (caixa normalizada, origem no topo-esquerdo)
+func trackObject(_ file: String, _ t0: Double, _ t1: Double, _ box: CGRect, _ rate: Double) {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: file))
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.maximumSize = CGSize(width: 960, height: 960)
+    gen.requestedTimeToleranceBefore = .zero
+    gen.requestedTimeToleranceAfter = .zero
+    // Vision usa origem em baixo-esquerda
+    let obs0 = VNDetectedObjectObservation(boundingBox: CGRect(x: box.minX, y: 1 - box.maxY, width: box.width, height: box.height))
+    let seq = VNSequenceRequestHandler()
+    let req = VNTrackObjectRequest(detectedObjectObservation: obs0)
+    req.trackingLevel = .accurate
+    var out: [[String: Any]] = []
+    var t = t0, lost = 0
+    let step = 1.0 / max(rate, 1)
+    while t <= t1 + 1e-6 {
+        var cg: CGImage? = nil
+        let s2 = DispatchSemaphore(value: 0)
+        gen.generateCGImageAsynchronously(for: CMTime(seconds: t, preferredTimescale: 600)) { img, _, _ in cg = img; s2.signal() }
+        s2.wait()
+        guard let img = cg else { t += step; continue }
+        do { try seq.perform([req], on: img) } catch { break }
+        guard let r = req.results?.first as? VNDetectedObjectObservation else { break }
+        if r.confidence < 0.25 { lost += 1; if lost > Int(rate) { break } } else { lost = 0 }
+        req.inputObservation = r
+        let b = r.boundingBox
+        out.append(["t": (t * 1000).rounded() / 1000, "x": b.minX, "y": 1 - b.maxY, "w": b.width, "h": b.height, "c": Double(r.confidence)])
+        if out.count % 10 == 0 { FileHandle.standardError.write("p \((t - t0) / max(0.001, t1 - t0))\n".data(using: .utf8)!) }
+        t += step
+    }
+    let json = try! JSONSerialization.data(withJSONObject: ["samples": out])
+    FileHandle.standardOutput.write(json)
+}
+
 // ---------------- MASK (pessoa) ----------------
 func mask(_ input: String, _ output: String) {
     guard let src = NSImage(contentsOfFile: input), let cg = src.cgImage(forProposedRect: nil, context: nil, hints: nil) else { fail("imagem inválida") }
@@ -315,6 +352,9 @@ case "text":
 case "track":
     guard args.count >= 3 else { fail("uso: nulls-helper track <video> [amostras/s]") }
     track(args[2], args.count >= 4 ? Double(args[3]) ?? 2 : 2)
+case "trackobj":
+    guard args.count >= 9, let t0 = Double(args[3]), let t1 = Double(args[4]), let x = Double(args[5]), let y = Double(args[6]), let w = Double(args[7]), let h = Double(args[8]) else { fail("uso: nulls-helper trackobj <video> <t0> <t1> <x> <y> <w> <h> [amostras/s]") }
+    trackObject(args[2], t0, t1, CGRect(x: x, y: y, width: w, height: h), args.count >= 10 ? Double(args[9]) ?? 10 : 10)
 case "mask":
     guard args.count >= 4 else { fail("uso: nulls-helper mask <img> <out.png>") }
     mask(args[2], args[3])
@@ -331,7 +371,7 @@ case "imagegen":
     guard args.count >= 4 else { fail("uso: nulls-helper imagegen <texto> <saida.png> [estilo]") }
     imageGen(args[2], args[3], args.count >= 5 ? args[4] : "illustration")
 case "version":
-    print("nulls-helper 1.3")
+    print("nulls-helper 1.4")
 default:
     fail("comando desconhecido: \(args[1])")
 }

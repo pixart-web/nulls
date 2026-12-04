@@ -1008,10 +1008,25 @@ route('POST', '/api/jobs/:id/to-library', async (_, { id: jid }) => { const j = 
 route('GET', '/files/:dir/:name', (_, { dir, name }, req, res) => { if (!['previews', 'outputs'].includes(dir) || !/^[\w.-]+$/.test(name)) return [404, 'não encontrado']; serveFile(req, res, path.join(DIRS[dir], name)); });
 
 const PUBLIC_REMOTE = /^\/(login\.html|styles\.css|review\.html|js\/(login|review)\.js|favicon)/;
+// Pedidos locais entram como o dono, por isso só se aceitam vindos da própria app ou de programas deste Mac.
+// Uma página web aberta no browser não pode usar a API: o Host tem de ser o endereço local (contra DNS rebinding)
+// e a origem, quando o browser a indica, tem de ser a própria app (contra pedidos de outros sites).
+function localRequestAllowed(req, p) {
+  const port = server.address()?.port;
+  const own = [`127.0.0.1:${port}`, `localhost:${port}`];
+  if (!own.includes(String(req.headers.host || '').toLowerCase())) return false;
+  const origin = req.headers.origin;
+  if (origin !== undefined && !own.some(h => origin.toLowerCase() === `http://${h}`)) return false;
+  const site = req.headers['sec-fetch-site'];
+  if (site === undefined || site === 'same-origin' || site === 'none') return true;
+  // abrir uma página da app a partir de um link noutro site é inofensivo; a API e os ficheiros não
+  return req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate' && !p.startsWith('/api/') && !p.startsWith('/files/');
+}
 async function handle(req, res, remote) {
   const url = new URL(req.url, 'http://x'); const p = decodeURIComponent(url.pathname);
   // identidade: localmente é o dono; na rede local é preciso sessão (exceto login e links de revisão)
   req.remote = remote;
+  if (!remote && !localRequestAllowed(req, p)) return send(res, 403, { error: 'Pedido recusado: só a app Nulls e programas deste Mac podem usar a API local' });
   if (!remote) req.user = OWNER;
   else { const se = state.sessions[parseCookies(req).nulls_s]; const u = se && se.exp > Date.now() && state.users[se.userId]; req.user = u && !u.disabled ? u : null; }
   currentUser = req.user;

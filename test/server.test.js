@@ -3,6 +3,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
+import http from 'node:http';
 import { TMP, ff, speechLike } from './helpers.js';
 
 const DATA = path.join(TMP, 'data'); fs.mkdirSync(DATA, { recursive: true });
@@ -58,4 +59,32 @@ test('pré-visualização renderizada', async () => {
   const r = await api(`/api/projects/${pid}/preview-render`, { method: 'POST' });
   if (!r.ready) { const j = await waitJob(r.jobId); assert.equal(j.status, 'done', j.error); }
   const r2 = await api(`/api/projects/${pid}/preview-render`, { method: 'POST' }); assert.equal(r2.ready, true);
+});
+
+// API local: só a própria app e programas deste Mac (CLAUDE-P02-001)
+const raw = (p, { method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
+  const u = new URL(base + p);
+  const r = http.request({ host: '127.0.0.1', port: u.port, path: u.pathname, method, headers: { host: u.host, ...headers } }, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+  r.on('error', reject); if (body) r.write(body); r.end();
+});
+test('API local recusa outros sites, DNS rebinding e mantém a app e a CLI', async () => {
+  const own = new URL(base).origin;
+  const port = new URL(base).port;
+  // pedido de outro site (formulário ou fetch em text/plain, sem preflight)
+  assert.equal(await raw('/api/lan', { method: 'PUT', headers: { origin: 'https://exemplo.invalid', 'content-type': 'text/plain' }, body: '{"enabled":true}' }), 403);
+  assert.equal(await raw('/api/assets', { headers: { origin: 'null' } }), 403);
+  // DNS rebinding: nome de outro domínio a apontar para 127.0.0.1
+  assert.equal(await raw('/api/assets', { headers: { host: `atacante.invalid:${port}` } }), 403);
+  assert.equal(await raw('/api/assets', { headers: { host: `127.0.0.1:1` } }), 403);
+  // browsers modernos: pedidos de outros sites, mesmo GET
+  assert.equal(await raw('/api/assets', { headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'no-cors' } }), 403);
+  assert.equal(await raw('/api/assets', { headers: { 'sec-fetch-site': 'same-site', 'sec-fetch-mode': 'cors' } }), 403);
+  assert.equal(await raw('/api/assets', { headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' } }), 403);
+  assert.equal((await api('/api/lan')).enabled, false);
+  // a própria app (mesma origem), abrir a app escrevendo o endereço, CLI/fetch do Node e localhost
+  assert.equal(await raw('/api/prompter', { method: 'PUT', headers: { origin: own, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' }, body: '{"text":"ok"}' }), 200);
+  assert.equal(await raw('/', { headers: { 'sec-fetch-site': 'none', 'sec-fetch-mode': 'navigate' } }), 200);
+  assert.equal(await raw('/', { headers: { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' } }), 200);
+  assert.equal(await raw('/api/status', { headers: { host: `localhost:${port}` } }), 200);
+  assert.ok((await api('/api/status')).version);
 });

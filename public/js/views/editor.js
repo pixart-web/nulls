@@ -3,6 +3,8 @@ import { $, $$, api, esc, fmtT, fmtTC, toast, store, loadAssets, loadProjects, l
 import { cameraPath } from '../shared/camera.js';
 import { newProjectDialog, STATUS_LABEL } from './home.js';
 import { rebuildProgram, addCut, autoCuts } from '../shared/multicam.js';
+import { hasCrop, cropToBox, placeSource, halfCrop, cropSize } from '../shared/crop.js';
+import { cropTool } from './crop-tool.js';
 import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
 // ---------- utilitários do modelo ----------
@@ -11,6 +13,7 @@ const end = c => c.start + len(c);
 const tEnd = (t, c) => t.kind === 'text' ? c.start + c.dur : end(c);
 const r3 = v => Math.round(v * 1000) / 1000;
 const ICON = {
+  crop: '<svg viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg>',
   eye: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   eyeoff: '<svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/></svg>',
   vol: '<svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9zM16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/></svg>',
@@ -154,6 +157,7 @@ function layout() {
     <div class="tl-resize" id="tlResize"></div>
     <div class="tl-bar">
       <button class="icon-btn" data-cmd="split" title="Dividir no cursor (S)">${ICON.split}</button>
+      <button class="icon-btn" data-cmd="crop" title="Recortar a imagem (C)">${ICON.crop}</button>
       <button class="icon-btn" data-cmd="delete" title="Apagar (⌫)">${ICON.del}</button>
       <button class="icon-btn" data-cmd="rdelete" title="Apagar e fechar espaço (⇧⌫)">${ICON.ripple}</button>
       <button class="icon-btn" data-cmd="dup" title="Duplicar (⌘D)">${ICON.dup}</button>
@@ -424,9 +428,10 @@ function renderInspector() {
       <div class="seg small" id="fit"><button data-v="fill" class="${c.fit !== 'fit' ? 'on' : ''}">Preencher</button><button data-v="fit" class="${c.fit === 'fit' ? 'on' : ''}">Mostrar tudo</button></div>
       ${srow('Escala', 'sc', 0.05, 3, 0.01, tr.scale ?? 1)}${srow('Posição X', 'px', -1, 1, 0.01, tr.x || 0)}${srow('Posição Y', 'py', -1, 1, 0.01, tr.y || 0)}
       ${srow('Rotação', 'rot', -180, 180, 1, tr.rotation || 0)}${srow('Opacidade', 'op', 0, 1, 0.01, c.opacity ?? 1)}
+      <div class="actions"><button class="btn sm primary" data-cmd="crop">Recortar imagem…</button>${hasCrop(c.crop) ? '<button class="btn sm" data-x="cropClear">Tirar recorte</button>' : ''}</div>
       <div class="actions"><button class="btn sm" data-x="pip">Picture-in-picture</button><button class="btn sm" data-x="splitL">Ecrã dividido ◧</button><button class="btn sm" data-x="splitR">◨</button><button class="btn sm" data-x="reset">Repor</button></div>
-      <details><summary class="muted" style="cursor:pointer">Recortar e animar</summary><div style="display:grid;gap:8px;margin-top:8px">
-        ${srow('Corte esq.', 'cl', 0, 0.45, 0.01, c.crop?.l || 0)}${srow('Corte dir.', 'cr', 0, 0.45, 0.01, c.crop?.r || 0)}${srow('Corte topo', 'ct', 0, 0.45, 0.01, c.crop?.t || 0)}${srow('Corte baixo', 'cb', 0, 0.45, 0.01, c.crop?.b || 0)}
+      <details><summary class="muted" style="cursor:pointer">Recorte fino e animação</summary><div style="display:grid;gap:8px;margin-top:8px">
+        ${srow('Corte esq.', 'cl', 0, 0.9, 0.005, c.crop?.l || 0)}${srow('Corte dir.', 'cr', 0, 0.9, 0.005, c.crop?.r || 0)}${srow('Corte topo', 'ct', 0, 0.9, 0.005, c.crop?.t || 0)}${srow('Corte baixo', 'cb', 0, 0.9, 0.005, c.crop?.b || 0)}
         <div class="actions"><button class="btn sm" data-x="kbIn">Zoom lento (Ken Burns)</button><button class="btn sm" data-x="kbOut">Afastar lento</button><button class="btn sm" data-x="kfClear">Tirar animação</button></div>
         ${c.keyframes?.scale?.length ? `<span class="muted" style="font-size:12px">Animação: ${c.keyframes.scale.length} fotogramas-chave de escala</span>` : ''}
       </div></details></section>
@@ -482,7 +487,7 @@ function renderInspector() {
   const T = () => (c.transform ||= {});
   bindSrow(box, 'sc', v => set(() => T().scale = v)); bindSrow(box, 'px', v => set(() => T().x = v)); bindSrow(box, 'py', v => set(() => T().y = v));
   bindSrow(box, 'rot', v => set(() => T().rotation = v)); bindSrow(box, 'op', v => set(() => c.opacity = v));
-  for (const k of ['l', 'r', 't', 'b']) bindSrow(box, 'c' + k, v => set(() => (c.crop ||= {})[k] = v));
+  for (const k of ['l', 'r', 't', 'b']) bindSrow(box, 'c' + k, v => set(() => { const cr = c.crop ||= {}, o = { l: 'r', r: 'l', t: 'b', b: 't' }[k]; cr[k] = Math.min(v, 0.95 - (cr[o] || 0)); keepAngleCrop(c); }));
   bindSrow(box, 'rfo', v => set(() => (c.reframe ||= { mode: 'auto' }).offset = v));
   bindSrow(box, 'trd', v => set(() => { if (c.transition) c.transition.dur = v; }));
   bindSrow(box, 'fi', v => set(() => c.fadeIn = v)); bindSrow(box, 'fo', v => set(() => c.fadeOut = v));
@@ -522,9 +527,10 @@ function renderInspector() {
     const cmd = e.target.closest('[data-cmd]'); if (cmd) return command(cmd.dataset.cmd);
     const x = e.target.closest('[data-x]')?.dataset.x; if (!x) return;
     if (x === 'pip') mutate(() => { c.fit = 'fill'; c.transform = { scale: 0.3, x: 0.32, y: 0.3 }; });
-    if (x === 'splitL') mutate(() => { c.fit = 'fill'; c.transform = { scale: 1, x: -0.25 }; c.crop = { l: 0.25, r: 0.25 }; });
-    if (x === 'splitR') mutate(() => { c.fit = 'fill'; c.transform = { scale: 1, x: 0.25 }; c.crop = { l: 0.25, r: 0.25 }; });
-    if (x === 'reset') mutate(() => { c.transform = {}; c.crop = null; c.opacity = 1; c.keyframes = null; c.fit = 'fill'; });
+    if (x === 'splitL') mutate(() => { c.fit = 'fit'; c.reframe = null; c.transform = { scale: 1, x: -0.25 }; c.crop = halfCrop(a?.info?.displayWidth || a?.info?.width || P.width, a?.info?.height || P.height, P.width, P.height); keepAngleCrop(c); });
+    if (x === 'splitR') mutate(() => { c.fit = 'fit'; c.reframe = null; c.transform = { scale: 1, x: 0.25 }; c.crop = halfCrop(a?.info?.displayWidth || a?.info?.width || P.width, a?.info?.height || P.height, P.width, P.height); keepAngleCrop(c); });
+    if (x === 'reset') mutate(() => { c.transform = {}; c.crop = null; c.opacity = 1; c.keyframes = null; c.fit = 'fill'; keepAngleCrop(c); });
+    if (x === 'cropClear') mutate(() => { c.crop = null; keepAngleCrop(c); });
     if (x === 'kbIn') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1 }, { t: r3(len(c)), v: 1.18 }] }; });
     if (x === 'kbOut') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1.18 }, { t: r3(len(c)), v: 1 }] }; });
     if (x === 'kfClear') mutate(() => { c.keyframes = null; });
@@ -857,6 +863,7 @@ function deleteSel(rippleDel) {
 }
 function command(cmd, btn) {
   if (cmd === 'split') splitAt(playhead);
+  if (cmd === 'crop') openCrop();
   if (cmd === 'delete') deleteSel(ripple);
   if (cmd === 'rdelete') deleteSel(true);
   if (cmd === 'dup') { const ids = [...sel]; if (!ids.length) return; mutate(() => { const ns = new Set(); for (const id of ids) { const { t, c } = findClip(id); if (!c) continue; const nc = structuredClone(c); nc.id = uid(); nc.start = tEnd(t, c); nc.group = null; if (ripple) for (const x of t.clips) if (x.start >= nc.start - 0.001) x.start += tEnd(t, c) - c.start; t.clips.push(nc); ns.add(nc.id); } sel = ns; }); }
@@ -885,6 +892,7 @@ function onKey(e) {
   else if (mod && k.toLowerCase() === 'v') { if (clipboard?.length) { const base = Math.min(...clipboard.map(x => x.clip.start)); mutate(() => { sel = new Set(); for (const x of clipboard) { const tr = P.tracks.find(t => t.id === x.trackId) || P.tracks.find(t => t.kind === x.kind); const nc = { ...structuredClone(x.clip), id: uid(), start: playhead + x.clip.start - base, group: null }; tr.clips.push(nc); sel.add(nc.id); } }); } }
   else if (mod && k.toLowerCase() === 's') { e.preventDefault(); saveNow(); }
   else if (k === 's' || k === 'S') command('split');
+  else if (!mod && (k === 'c' || k === 'C')) command('crop');
   else if (k === 'Backspace' || k === 'Delete') { e.preventDefault(); deleteSel(e.shiftKey || ripple); }
   else if (k === 'm' || k === 'M') command('marker');
   else if (k === 'g' || k === 'G') command('group');
@@ -969,6 +977,52 @@ function getMedia(c, a, kind) {
   }
   return m;
 }
+// posição da imagem no quadro; com recorte, a parte escolhida é ampliada como na exportação
+function placeMedia(m, c, a) {
+  const s = m.style;
+  if (!hasCrop(c.crop)) { s.position = s.left = s.top = s.width = s.height = s.maxWidth = s.clipPath = ''; s.objectFit = c.fit === 'fit' ? 'contain' : 'cover'; return; }
+  const iw = a.info?.displayWidth || a.info?.width || P.width, ih = a.info?.height || P.height;
+  const rf = c.reframe?.mode && c.reframe.mode !== 'off' && c.fit !== 'fit' && m.tagName === 'VIDEO' && Math.abs(iw / ih - P.width / P.height) > 0.02; // já reenquadrado: o recorte é feito sobre essa janela
+  const g = placeSource(rf ? P.width : iw, rf ? P.height : ih, P.width, P.height, { crop: c.crop, fit: c.fit }), b = cropToBox(c.crop);
+  const pc = v => `${Math.max(0, v) * 100}%`;
+  Object.assign(s, { position: 'absolute', left: g.x * 100 + '%', top: g.y * 100 + '%', width: g.w * 100 + '%', height: g.h * 100 + '%', maxWidth: 'none', objectFit: rf ? 'cover' : 'fill' });
+  s.clipPath = `inset(${pc(Math.max(b.y, -g.y / g.h))} ${pc(1 - Math.min(b.x + b.w, (1 - g.x) / g.w))} ${pc(1 - Math.min(b.y + b.h, (1 - g.y) / g.h))} ${pc(Math.max(b.x, -g.x / g.w))})`;
+}
+// multicâmara: o recorte fica no ângulo, para sobreviver a novos cortes
+function keepAngleCrop(c) {
+  if (!P.multicam || c.mcAngle == null) return;
+  const st = ((P.multicam.angleStyle ||= {})[c.mcAngle] ||= {}); st.crop = structuredClone(c.crop || null); st.fit = c.fit || 'fill';
+}
+async function openCrop() {
+  const visual = x => { const k = x.c && assetById(x.c.assetId)?.kind; return x.t?.kind === 'video' && (k === 'video' || k === 'image'); };
+  let f = [...sel].map(findClip).find(visual);
+  if (!f) { // sem seleção: o clip de vídeo mais acima no cursor
+    for (const t of P.tracks) if (t.kind === 'video' && !t.hidden) for (const c of t.clips) if (playhead >= c.start && playhead < end(c) && visual({ t, c })) f = { t, c };
+    if (!f) return toast('Põe o cursor sobre um vídeo ou imagem para recortar.', true);
+    sel = new Set([f.c.id]); renderAll();
+  }
+  const { c } = f, a = assetById(c.assetId), id = c.id, pid = P.id;
+  if (c.locked) return toast('Este clip está bloqueado.', true);
+  if (playing) stop();
+  const srcW = a.info?.displayWidth || a.info?.width || P.width, srcH = a.info?.height || P.height;
+  const lt = clamp(playhead - c.start, 0, len(c)) * (c.speed || 1);
+  const same = x => x.id !== id && x.assetId === a.id && !x.locked;
+  const r = await cropTool($('#stageWrap', el), {
+    src: a.kind === 'image' ? `/api/assets/${a.id}/original` : `/api/assets/${a.id}/file`, kind: a.kind, time: c.freeze ? c.in : c.reverse ? c.out - lt : c.in + lt,
+    srcW, srcH, crop: c.crop, fit: c.fit, projW: P.width, projH: P.height, siblings: P.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).filter(same).length,
+  });
+  if (!r || P?.id !== pid || !el.isConnected) return;
+  const cur = findClip(id).c; if (!cur) return;
+  const had = cur.reframe?.mode && cur.reframe.mode !== 'off';
+  mutate(() => {
+    for (const x of [cur, ...(r.all ? P.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).filter(same) : [])]) {
+      x.crop = r.crop ? { ...r.crop } : null; x.fit = r.after === 'fill' ? 'fill' : 'fit'; x.reframe = null; keepAngleCrop(x);
+    }
+    if (r.after === 'project') [P.width, P.height] = cropSize(srcW, srcH, r.crop);
+  });
+  if (r.after === 'project') fitStage();
+  toast(`${r.crop ? 'Recorte aplicado' : 'Recorte retirado'}${r.after === 'project' ? ` — projeto a ${P.width} × ${P.height}` : ''}${had ? '. O reenquadramento automático foi desligado neste clip' : ''}`);
+}
 function renderStage(fromLoop) {
   const st = $('#stage', el); if (!st) return;
   const t = playhead; const sw = st.clientWidth, sh = st.clientHeight, k = sw / P.width;
@@ -1000,11 +1054,9 @@ function renderStage(fromLoop) {
       if (c.fadeOut && ce - t < c.fadeOut) op *= (ce - t) / c.fadeOut;
       layer.style.opacity = op;
       layer.style.transform = `translate(${x * sw}px, ${y * sh}px) scale(${scale}) rotate(${c.transform?.rotation || 0}deg)`;
-      const cr = c.crop || {};
-      m.style.clipPath = cr.l || cr.r || cr.t || cr.b ? `inset(${(cr.t || 0) * 100}% ${(cr.r || 0) * 100}% ${(cr.b || 0) * 100}% ${(cr.l || 0) * 100}%)` : '';
-      m.style.objectFit = c.fit === 'fit' ? 'contain' : 'cover';
+      placeMedia(m, c, a);
       layer.style.mixBlendMode = { screen: 'screen', multiply: 'multiply', overlay: 'overlay', softlight: 'soft-light', lighten: 'lighten', darken: 'darken', addition: 'plus-lighter', difference: 'difference' }[c.blend] || '';
-      applyMaskCSS(m, c.mask);
+      applyMaskCSS(m, hasCrop(c.crop) ? null : c.mask); applyMaskCSS(layer, hasCrop(c.crop) ? c.mask : null);
       if (c.enhance) m.style.filter = `brightness(${1 + (c.enhance.exposure || 0) * 0.5}) contrast(${1 + (c.enhance.contrast ?? 0.25) * 0.5}) saturate(${c.enhance.saturation ?? 1}) sepia(${Math.max(0, c.enhance.warmth || 0) * 0.25})`; else m.style.filter = '';
       // reenquadramento: posição da janela
       if (kind === 'video' && c.reframe?.mode && c.reframe.mode !== 'off' && c.fit !== 'fit') {

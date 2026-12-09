@@ -4,7 +4,8 @@ import { $, $$, api, esc, fmtT, toast, h, loadAssets, modal } from '../core.js';
 let streams = {}, recorders = {}, chunks = {}, state = 'idle', t0 = 0, paused = 0, pauseAt = 0, timerI = null, schedT = null;
 let srcId = null, region = null, meterRAF = null, drawCanvas = null, drawing = false;
 const opts = { screen: true, cam: false, mic: true, system: false, countdown: 3, camId: '', micId: '', draw: false, input: false, typing: false };
-let recStart = 0, pauses = [], inputOn = false;
+let recStart = 0, pauses = [], inputOn = false, starting = false;
+const have = { mic: true, cam: true }; // há algum dispositivo ligado?
 
 export async function mount(el) {
   el.innerHTML = `<div class="page">
@@ -58,10 +59,11 @@ export async function mount(el) {
         </div>
       </div>
     </div></div>`;
+  const onDev = () => refreshDevices(el); navigator.mediaDevices.addEventListener('devicechange', onDev);
   bind(el); bindPrompter(el);
   await listDevices(el);
   await listSources(el);
-  return async () => { if (state !== 'idle') await stopRec(el, true); stopAll(); clearTimeout(schedT); window.nulls?.onRecToggle?.(null); document.removeEventListener('keydown', key); };
+  return async () => { if (state !== 'idle') await stopRec(el, true); stopAll(); clearTimeout(schedT); window.nulls?.onRecToggle?.(null); document.removeEventListener('keydown', key); navigator.mediaDevices.removeEventListener('devicechange', onDev); };
 }
 
 const key = e => { if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'r') { e.preventDefault(); $('#recBtn')?.click(); } };
@@ -97,12 +99,26 @@ function bind(el) {
 
 async function listDevices(el) {
   try { await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(t => t.stop())); } catch { }
-  const devs = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-  const cams = devs.filter(d => d.kind === 'videoinput'), mics = devs.filter(d => d.kind === 'audioinput');
-  $('#camSel', el).innerHTML = cams.map(d => `<option value="${d.deviceId}">${esc(d.label || 'Câmara')}</option>`).join('') || '<option value="">Sem câmaras</option>';
-  $('#micSel', el).innerHTML = mics.map(d => `<option value="${d.deviceId}">${esc(d.label || 'Microfone')}</option>`).join('') || '<option value="">Sem microfones</option>';
-  opts.camId = cams[0]?.deviceId || ''; opts.micId = mics[0]?.deviceId || '';
+  await refreshDevices(el);
 }
+// um Mac mini, por exemplo, não traz microfone nem câmara: a opção fica desligada até ligares um
+async function refreshDevices(el) {
+  const devs = await navigator.mediaDevices.enumerateDevices().catch(() => null); if (!devs || !$('#micSel', el)) return;
+  for (const [k, kind, name, none] of [['cam', 'videoinput', 'Câmara', 'Nenhuma câmara ligada'], ['mic', 'audioinput', 'Microfone', 'Nenhum microfone ligado']]) {
+    const list = devs.filter(d => d.kind === kind), sl = $(`#${k}Sel`, el), ck = $(k === 'cam' ? '#oCam' : '#oMic', el);
+    have[k] = list.length > 0;
+    sl.innerHTML = list.map(d => `<option value="${esc(d.deviceId)}">${esc(d.label || name)}</option>`).join('') || `<option value="">${none}</option>`;
+    if (!list.some(d => d.deviceId === opts[k + 'Id'])) opts[k + 'Id'] = list[0]?.deviceId || '';
+    sl.value = opts[k + 'Id']; sl.disabled = ck.disabled = !have[k]; ck.checked = have[k] && opts[k];
+  }
+}
+// abre câmara ou microfone; se o dispositivo escolhido desapareceu, usa o predefinido
+async function openDevice(k) {
+  const base = k === 'cam' ? { width: { ideal: 1920 }, height: { ideal: 1080 } } : { echoCancellation: true, noiseSuppression: false }, type = k === 'cam' ? 'video' : 'audio', id = opts[k + 'Id'];
+  try { return await navigator.mediaDevices.getUserMedia({ [type]: id ? { ...base, deviceId: { exact: id } } : base }); }
+  catch (e) { if (id && ['NotFoundError', 'OverconstrainedError'].includes(e.name)) return navigator.mediaDevices.getUserMedia({ [type]: base }); throw e; }
+}
+const why = (e, what, pane) => e.name === 'NotFoundError' ? `não encontrei ${what}` : e.name === 'NotAllowedError' ? `sem permissão para ${what} (Definições do Sistema → Privacidade e Segurança → ${pane})` : `${what}: ${e.message}`;
 async function listSources(el) {
   const box = $('#srcBox', el);
   if (!window.nulls?.getSources) { box.innerHTML = '<p class="hint" style="margin:0">O browser vai perguntar que ecrã, janela ou separador gravar.</p>'; return; }
@@ -115,25 +131,26 @@ async function listSources(el) {
 function stopAll() { for (const s of Object.values(streams)) s?.getTracks().forEach(t => t.stop()); streams = {}; cancelAnimationFrame(meterRAF); }
 async function startPreview(el) {
   stopAll();
-  try {
-    if (opts.screen) {
-      if (window.nulls?.setCaptureSource) await window.nulls.setCaptureSource(srcId, opts.system);
-      const ds = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: opts.system });
-      streams.screen = new MediaStream(ds.getVideoTracks());
-      if (opts.system && ds.getAudioTracks().length) streams.system = new MediaStream(ds.getAudioTracks());
-      else if (opts.system) toast('O áudio do sistema não está disponível para esta fonte.', true);
-      ds.getVideoTracks()[0].onended = () => { if (state !== 'idle') stopRec(el); };
-    }
-    if (opts.cam) streams.cam = await navigator.mediaDevices.getUserMedia({ video: { deviceId: opts.camId ? { exact: opts.camId } : undefined, width: { ideal: 1920 }, height: { ideal: 1080 } } });
-    if (opts.mic) streams.mic = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: opts.micId ? { exact: opts.micId } : undefined, echoCancellation: true, noiseSuppression: false } });
-  } catch (e) { toast(`Não consegui aceder às fontes: ${e.message}`, true); return false; }
+  const bad = []; // cada fonte é independente: se uma falhar, as outras continuam
+  if (opts.screen) try {
+    if (window.nulls?.setCaptureSource) await window.nulls.setCaptureSource(srcId, opts.system);
+    const ds = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: opts.system });
+    streams.screen = new MediaStream(ds.getVideoTracks());
+    if (opts.system && ds.getAudioTracks().length) streams.system = new MediaStream(ds.getAudioTracks());
+    else if (opts.system) toast('O áudio do sistema não está disponível para esta fonte.', true);
+    ds.getVideoTracks()[0].onended = () => { if (state !== 'idle') stopRec(el); };
+  } catch (e) { bad.push(why(e, 'o ecrã', 'Gravação do ecrã')); }
+  if (opts.cam && have.cam) try { streams.cam = await openDevice('cam'); } catch (e) { bad.push(why(e, 'a câmara', 'Câmara')); }
+  if (opts.mic && have.mic) try { streams.mic = await openDevice('mic'); } catch (e) { bad.push(why(e, 'o microfone', 'Microfone')); }
+  const any = !!(streams.screen || streams.cam || streams.mic);
+  if (bad.length) toast(`${any ? 'A continuar sem uma das fontes' : 'Não consegui aceder às fontes'}: ${bad.join('; ')}.`, true);
   const pv = $('#pv', el), cam = $('#cam', el);
   pv.srcObject = streams.screen || streams.cam || null; cam.hidden = !(streams.screen && streams.cam); cam.srcObject = streams.screen && streams.cam ? streams.cam : null;
   $('#hint', el).hidden = !!(streams.screen || streams.cam);
   $('#regionBtn', el).disabled = !streams.screen; $('#shotBtn', el).disabled = !streams.screen;
   if (streams.mic) meter(el, streams.mic);
   pv.onloadedmetadata = () => { if (drawCanvas) { drawCanvas.width = pv.videoWidth; drawCanvas.height = pv.videoHeight; } };
-  return true;
+  return any || !bad.length;
 }
 function meter(el, stream) {
   const ac = new AudioContext(); const an = ac.createAnalyser(); an.fftSize = 512; ac.createMediaStreamSource(stream).connect(an);
@@ -146,6 +163,11 @@ function pickMime(kind) {
   return c.find(m => MediaRecorder.isTypeSupported(m)) || '';
 }
 async function beginRec(el, scheduled) {
+  if (starting || state !== 'idle') return; // dois cliques durante a contagem não podem arrancar duas gravações
+  starting = true;
+  try { await startRec(el, scheduled); } finally { starting = false; }
+}
+async function startRec(el, scheduled) {
   if (!Object.keys(streams).length) { const ok = await startPreview(el); if (!ok) return; }
   if (!streams.screen && !streams.cam && !streams.mic) return toast('Escolhe pelo menos uma fonte.', true);
   if (opts.countdown && !scheduled) {
@@ -177,7 +199,7 @@ async function beginRec(el, scheduled) {
   if ($('#tpAuto', el)?.checked) tp.postMessage({ type: 'play' });
   $('#recBtn', el).textContent = '■ Parar e guardar'; $('#pauseBtn', el).disabled = false; $('#stopBtn', el).disabled = false;
   const badge = h('<div class="rec-badge"><i></i><span>0:00</span></div>'); $('#stage', el).append(badge);
-  timerI = setInterval(() => { const t = (state === 'paused' ? pauseAt - t0 - paused : Date.now() - t0 - paused) / 1000; badge.querySelector('span').textContent = fmtT(t); $('#recInfo', el).textContent = state === 'paused' ? 'Em pausa' : 'A gravar…'; }, 250);
+  clearInterval(timerI); timerI = setInterval(() => { const t = (state === 'paused' ? pauseAt - t0 - paused : Date.now() - t0 - paused) / 1000; badge.querySelector('span').textContent = fmtT(t); $('#recInfo', el).textContent = state === 'paused' ? 'Em pausa' : 'A gravar…'; }, 250);
 }
 function togglePause(el) {
   if (state === 'idle') return;

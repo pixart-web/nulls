@@ -1,7 +1,7 @@
 {
   "name": "nulls-video-editor",
   "productName": "Nulls - Video Editor",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "type": "module",
   "description": "Nulls - Video Editor: editor multipista, clips com IA, gravação, legendas e melhoria de vídeo, 100% local",

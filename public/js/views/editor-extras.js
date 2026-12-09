@@ -1,13 +1,12 @@
 // Funções auxiliares do editor: geometria fonte ↔ visor, gráficos animados, medidores de imagem e corte ao ritmo.
 
+import { placeSource } from '../shared/crop.js';
 // ---------- geometria: coordenadas normalizadas da fonte ↔ do quadro do projeto ----------
-// Considera preencher/mostrar tudo, escala e posição do clip (ignora rotação e recorte).
+// Considera preencher/mostrar tudo, escala, posição e recorte do clip (ignora rotação).
 export function clipGeometry(c, a, P) {
   const sw = a?.info?.displayWidth || a?.info?.width || P.width, sh = a?.info?.height || P.height;
-  const sc = c.transform?.scale ?? 1;
-  const k = (c.fit === 'fit' ? Math.min(P.width / sw, P.height / sh) : Math.max(P.width / sw, P.height / sh)) * sc;
-  const dw = sw * k / P.width, dh = sh * k / P.height; // tamanho no quadro (fração)
-  const x0 = (1 - dw) / 2 + (c.transform?.x || 0), y0 = (1 - dh) / 2 + (c.transform?.y || 0);
+  const g = placeSource(sw, sh, P.width, P.height, { crop: c.crop, fit: c.fit, scale: c.transform?.scale ?? 1, x: c.transform?.x || 0, y: c.transform?.y || 0 });
+  const dw = g.w, dh = g.h, x0 = g.x, y0 = g.y; // imagem de origem inteira no quadro (frações)
   return {
     toCanvas: (nx, ny) => [x0 + nx * dw, y0 + ny * dh],
     toSource: (cx, cy) => [(cx - x0) / dw, (cy - y0) / dh],

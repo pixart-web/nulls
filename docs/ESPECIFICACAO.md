@@ -40,13 +40,13 @@ A publicação depende do destino:
 - Agendar com o computador desligado exige um servidor próprio opcional, onde o trabalho corre.
 - Para canais sem publicação direta, a aplicação gera um pacote com vídeo, capa, texto e legendas.
 
-## Estado atual (v0.5.0)
+## Estado atual (v0.5.1)
 
 | Módulo | Estado | Notas |
 |---|---|---|
 | Importação e biblioteca | ✅ | Lote, pastas vigiadas, ligação por caminho, duplicados, proxies, religação, descrição visual por IA, pesquisa pelo que é dito e pelo que se vê. |
 | Gravação e captura | ✅ | **Teleponto** (segue a voz, espelho, sempre por cima e excluído da captura na app), Ecrã/janela/região, webcam, micro, áudio do sistema, agendamento, pausa, contagem, atalho global, desenho em direto, capturas, placas de captura/VHS, **destaque de cliques e atalhos de teclado** (sobreposições editáveis; o texto escrito só com autorização explícita). |
-| Editor multipista | ✅ | Todas as operações listadas. |
+| Editor multipista | ✅ | Todas as operações listadas, com **recorte visual** da imagem. |
 | Imagem e efeitos | ✅ | Inclui **modos de mistura** (ecrã, multiplicar, sobrepor, luz suave, clarear, escurecer, adicionar, diferença) e **máscaras livres** (elipse, retângulo, retângulo arredondado, forma desenhada à mão, com borda suave e inversão). Inclui **seguimento de objetos** (Apple Vision) para gráficos e texto, **desfocagem de rostos e objetos seguidos**, **câmara lenta por interpolação**, **medidores de cor**, **HDR** (HLG/PQ, exportação HEVC 10 bits e conversão HDR↔SDR) e **multicâmara**. |
 | Áudio | ✅ | **Sincronização por forma de onda**, **voz de estúdio**, ducking com níveis, **deteção de ritmo e cortes à batida**, **biblioteca de 20 efeitos sonoros** sintetizados localmente. |
 | Transcrição e legendas | ✅ | Inclui **identificação de intervenientes** local (impressão vocal MFCC + tom, agrupamento automático ou pelo número indicado), nomes e cores editáveis, legendas com cor por interveniente. |

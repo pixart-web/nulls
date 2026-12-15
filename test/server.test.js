@@ -4,7 +4,9 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs';
 import http from 'node:http';
+import { spawnSync } from 'node:child_process';
 import { TMP, ff, speechLike } from './helpers.js';
+import { BIN } from '../lib/bin.js';
 
 const DATA = path.join(TMP, 'data'); fs.mkdirSync(DATA, { recursive: true });
 process.env.NULLS_DATA = DATA; process.env.PORT = '0';
@@ -59,6 +61,38 @@ test('pré-visualização renderizada', async () => {
   const r = await api(`/api/projects/${pid}/preview-render`, { method: 'POST' });
   if (!r.ready) { const j = await waitJob(r.jobId); assert.equal(j.status, 'done', j.error); }
   const r2 = await api(`/api/projects/${pid}/preview-render`, { method: 'POST' }); assert.equal(r2.ready, true);
+});
+
+// Conversor: MP4 → MP3 e outros formatos, pasta de destino e ficheiros que não servem
+const streams = f => JSON.parse(spawnSync(BIN.ffprobe, ['-v', 'error', '-show_streams', '-of', 'json', f], { encoding: 'utf8' }).stdout).streams.map(s => s.codec_name);
+test('converter MP4 para MP3 e guardar na pasta escolhida com o nome original', async () => {
+  const dir = path.join(TMP, 'saida'); fs.mkdirSync(dir, { recursive: true });
+  const conv = async () => { const r = await api('/api/convert', { method: 'POST', body: { assetIds: [A.id], preset: 'mp3', saveDir: dir, options: { trim: { s: 0, e: 2 } } } }); const j = await waitJob(r.jobs[0].id); assert.equal(j.status, 'done', j.error); return j; };
+  const j1 = await conv(), j2 = await conv();
+  assert.equal(j1.savedTo, path.join(dir, 'cam-a.mp3'));
+  assert.equal(j2.savedTo, path.join(dir, 'cam-a (2).mp3'), 'não pode apagar o ficheiro anterior');
+  assert.deepEqual(streams(j1.savedTo), ['mp3']);
+});
+test('converter para vários formatos de vídeo e áudio', async () => {
+  const want = { 'mov-h264': ['h264', 'aac'], 'mkv-h264': ['h264', 'aac'], avi: ['mpeg4', 'mp3'], wmv: ['wmv2', 'wmav2'], mpeg2: ['mpeg2video', 'mp2'], 'mp3-128': ['mp3'], alac: ['alac'], aiff: ['pcm_s16be'], 'wav-cd': ['pcm_s16le'], opus: ['opus'] };
+  for (const [preset, codecs] of Object.entries(want)) {
+    const r = await api('/api/convert', { method: 'POST', body: { assetIds: [A.id], preset, options: { trim: { s: 0, e: 1.5 } } } });
+    const j = await waitJob(r.jobs[0].id); assert.equal(j.status, 'done', `${preset}: ${j.error}`);
+    assert.deepEqual(streams(path.join(DATA, 'outputs', j.output)), codecs, preset);
+  }
+  const r = await api('/api/convert', { method: 'POST', body: { assetIds: [M.id], preset: 'mp3-192' } }); // WAV → MP3
+  assert.equal((await waitJob(r.jobs[0].id)).status, 'done');
+});
+test('converter recusa o que não faz sentido e diz porquê', async () => {
+  const mute = path.join(TMP, 'mudo.mp4'); ff(['-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=2', '-c:v', 'libx264', mute]);
+  const [S] = await api('/api/assets/import-paths', { method: 'POST', body: { paths: [mute] } });
+  for (let i = 0; i < 50 && (await api(`/api/assets/${S.id}`)).status !== 'ready'; i++) await new Promise(r => setTimeout(r, 200));
+  await assert.rejects(api('/api/convert', { method: 'POST', body: { assetIds: [S.id], preset: 'mp3' } }), /não tem som/);
+  await assert.rejects(api('/api/convert', { method: 'POST', body: { assetIds: [M.id], preset: 'mp4-720' } }), /áudio só pode/);
+  await assert.rejects(api('/api/convert', { method: 'POST', body: { assetIds: [A.id], preset: 'mp3', saveDir: path.join(TMP, 'nao-existe') } }), /pasta de destino/);
+  const r = await api('/api/convert', { method: 'POST', body: { assetIds: [A.id, M.id], preset: 'gif', options: { trim: { s: 0, e: 1 } } } });
+  assert.equal(r.jobs.length, 1); assert.equal(r.skipped.length, 1);
+  await waitJob(r.jobs[0].id);
 });
 
 // API local: só a própria app e programas deste Mac (CLAUDE-P02-001)

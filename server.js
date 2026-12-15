@@ -3,7 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { BIN } from './lib/bin.js';
 import { probe, analyze, buildVideoFilter, buildAudioFilter, encodeArgs, outputSize, CODECS, run } from './lib/pipeline.js';
@@ -12,7 +12,7 @@ import { buildComposition, projectDuration, timelineWords, clipEnd } from './lib
 import { transcribe, modelPath, subtitleCues, toSRT, toVTT, parseSRT, findFillers, findSilences, findRetakes } from './lib/transcribe.js';
 import { findMoments, ollamaModel, askLLM } from './lib/autoclip.js';
 import { trackAsset } from './lib/reframe.js';
-import { convertOne, joinFiles, presetList, PRESETS } from './lib/convert.js';
+import { convertOne, joinFiles, presetList, PRESETS, cannotConvert, saveCopy } from './lib/convert.js';
 import { toXmeml } from './lib/xml.js';
 import { CAPTION_STYLES } from './lib/text.js';
 import { diarize } from './lib/speakers.js';
@@ -469,14 +469,16 @@ runners.convert = async (job, { signal, progress }) => {
   const outs = await convertOne(a, job.params.preset, { ...job.params, outDir: DIRS.outputs, baseName: job.id }, { onProgress: progress, signal });
   job.output = path.basename(outs[0]);
   job.outputSize = fs.statSync(outs[0]).isDirectory() ? fs.readdirSync(outs[0]).length : fs.statSync(outs[0]).size;
-  return { output: job.output };
+  if (job.params.saveDir) job.savedTo = saveCopy(outs[0], job.params.saveDir, path.parse(a.name).name);
+  return { output: job.output, savedTo: job.savedTo };
 };
 runners.join = async (job, { signal, progress }) => {
   const list = job.params.assetIds.map(getAsset).filter(Boolean);
   const out = path.join(DIRS.outputs, `${job.id}.mp4`);
   const r = await joinFiles(list, out, { onProgress: progress, signal, tmpDir: DIRS.tmp });
   job.output = path.basename(out); job.outputSize = fs.statSync(out).size;
-  return r;
+  if (job.params.saveDir) job.savedTo = saveCopy(out, job.params.saveDir, `${path.parse(list[0].name).name} (unido)`);
+  return { ...r, savedTo: job.savedTo };
 };
 runners.package = async (job, { progress }) => {
   const p = loadProject(job.projectId);
@@ -861,8 +863,34 @@ route('DELETE', '/api/brands/:id', (_, { id: bid }) => { delete state.brands[bid
 route('POST', '/api/brands/:id/apply', async (req, { id: bid }) => { const { projectIds } = await readJson(req); const b = state.brands[bid]; for (const pid of projectIds) { const p = applyBrand(loadProject(pid), b); saveProject(p, true); } audit('brand-batch', `${b.name} → ${projectIds.length} projetos`); return { ok: true }; });
 
 // --- conversor
-route('POST', '/api/convert', async req => { const b = await readJson(req); return b.assetIds.map(aid => addJob('convert', `${PRESETS[b.preset]?.label || b.preset} · ${getAsset(aid)?.name}`, { assetId: aid }, { ...b.options, preset: b.preset })); });
-route('POST', '/api/join', async req => { const b = await readJson(req); return addJob('join', `Unir ${b.assetIds.length} ficheiros`, {}, b); });
+// Pasta de destino escolhida no Mac (só na própria app; quem entra pela rede local não escreve no disco do dono)
+function saveDirFor(req, dir) {
+  if (!dir || req.remote) return null;
+  try { return path.isAbsolute(dir) && fs.statSync(dir).isDirectory() ? dir : null; } catch { return null; }
+}
+route('POST', '/api/convert', async req => {
+  const b = await readJson(req);
+  if (!PRESETS[b.preset]) return [400, { error: 'Escolhe um formato de saída' }];
+  const ids = Array.isArray(b.assetIds) ? b.assetIds : [];
+  const bad = ids.map(aid => [getAsset(aid), cannotConvert(getAsset(aid), b.preset)]).filter(([, why]) => why);
+  if (!ids.length || bad.length === ids.length) return [400, { error: bad[0]?.[1] || 'Escolhe pelo menos um ficheiro' }];
+  const saveDir = saveDirFor(req, b.saveDir);
+  if (b.saveDir && !saveDir) return [400, { error: 'Não encontrei a pasta de destino' }];
+  const { saveDir: _sd, ...options } = b.options || {};
+  const jobs = ids.filter(aid => !cannotConvert(getAsset(aid), b.preset)).map(aid => addJob('convert', `${PRESETS[b.preset].label} · ${getAsset(aid).name}`, { assetId: aid }, { ...options, preset: b.preset, saveDir }));
+  return { jobs, skipped: bad.map(([a, why]) => ({ name: a?.name, why })) };
+});
+route('POST', '/api/join', async req => {
+  const b = await readJson(req);
+  const saveDir = saveDirFor(req, b.saveDir);
+  if (b.saveDir && !saveDir) return [400, { error: 'Não encontrei a pasta de destino' }];
+  return addJob('join', `Unir ${b.assetIds.length} ficheiros`, {}, { assetIds: b.assetIds, saveDir });
+});
+route('POST', '/api/jobs/:id/reveal', (req, { id: jid }) => {
+  const f = state.jobs[jid]?.savedTo;
+  if (req.remote || !f || !fs.existsSync(f)) return [404, { error: 'Ficheiro já não está na pasta' }];
+  execFile('open', ['-R', f]); return { ok: true };
+});
 
 // --- tarefas
 route('GET', '/api/jobs', () => Object.values(state.jobs).sort((a, b) => b.createdAt - a.createdAt).slice(0, 200));

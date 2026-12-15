@@ -7,11 +7,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with: { node-version: 22 }
       - name: FFmpeg
         run: brew install ffmpeg
+      - name: Programa auxiliar (Swift)
+        run: mkdir -p vendor/bin && swiftc -O native/nulls-helper.swift -o vendor/bin/nulls-helper
       - name: Dependências (sem Electron)
         run: npm ci --ignore-scripts
       - name: Sintaxe

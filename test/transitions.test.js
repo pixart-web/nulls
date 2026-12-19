@@ -108,3 +108,16 @@ test('todas as transições exportam numa sequência de imagens', async () => {
   const out = await exportP(proj(clips), 'tr-todas');
   assert.ok(Math.abs((await probe(out)).duration - TRANSITIONS.length * 0.5) < 0.15);
 });
+
+test('escala animada é sempre o último filtro antes da tela (FFmpeg 9.1 recusa tamanhos variáveis no fade)', async () => {
+  const P = proj([clip('a', 'green', 0, 2, { keyframes: { scale: [{ t: 0, v: 1 }, { t: 2, v: 1.2 }] }, fadeIn: 0.5, transform: { rotation: 10 } }), clip('b', 'blue', 2, 2, { anim: { in: 'grow', inDur: 1, loop: 'pulse' } })]);
+  const out = path.join(TMP, 'an-ordem.mp4');
+  const c = await buildComposition(P, id => assets[id], { out, cacheDir: path.join(TMP, 'cache') });
+  const g = fs.readFileSync(c.filterFile, 'utf8');
+  const chains = g.split(';\n').filter(x => x.includes(':eval=frame:flags=bicubic'));
+  assert.equal(chains.length, 2);
+  for (const ch of chains) assert.match(ch, /:eval=frame:flags=bicubic\[vc\d+\]$/, ch.slice(-200));
+  const r = spawnSync(BIN.ffmpeg, ['-y', '-v', 'error', ...c.args], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(near(px(out, 1.5, 160, 90), [0, 255, 0]), 'zoom lento com rotação e fade');
+});

@@ -6,6 +6,8 @@ import { rebuildProgram, addCut, autoCuts } from '../shared/multicam.js';
 import { hasCrop, cropToBox, placeSource, halfCrop, cropSize } from '../shared/crop.js';
 import { cropTool } from './crop-tool.js';
 import { placeImages, cornerTransform, LOGO_SCALE } from '../shared/images.js';
+import { TRANSITIONS, TR_GROUPS, trOf, trStyle, needsTail, randomTransition } from '../shared/transitions.js';
+import { ANIM_IN, ANIM_OUT, ANIM_LOOP, animAt, hasAnim } from '../shared/animations.js';
 import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
 // ---------- utilitários do modelo ----------
@@ -43,7 +45,39 @@ const TEXT_PRESETS = [
   { name: 'Chamada à ação', sub: 'Segue / subscreve', text: 'Segue para mais 👉', style: { size: 64, weight: 'bold', box: true, boxColor: '#F5B83DE6', color: '#1A1306' }, pos: { x: 0.5, y: 0.8 }, anim: 'pop', dur: 3 },
   { name: 'Citação', sub: 'Itálico elegante', text: '“Uma frase que fica.”', style: { size: 70, weight: 'medium', font: 'Georgia-Italic' }, pos: { x: 0.5, y: 0.5 }, anim: 'fade', dur: 4 },
 ];
-const TRANSITIONS = [['none', 'Corte seco'], ['dissolve', 'Dissolver'], ['black', 'Do preto'], ['slide', 'Deslizar'], ['zoom', 'Zoom']];
+const trOptions = cur => `<option value="none">Corte seco</option>${TR_GROUPS.map(([g, gl]) => `<optgroup label="${gl}">${TRANSITIONS.filter(x => x.group === g).map(x => `<option value="${x.id}" ${cur === x.id ? 'selected' : ''}>${x.label}</option>`).join('')}</optgroup>`).join('')}`;
+const animOptions = (list, cur) => `<option value="">Nenhuma</option>${list.map(x => `<option value="${x.id}" ${cur === x.id ? 'selected' : ''}>${x.label}</option>`).join('')}`;
+// estilo de transição (trStyle) num elemento: opacidade, deslocação/escala, recorte, máscara e filtro
+function styleTr(elm, S, unitX = '%', kx = 100, ky = 100) {
+  elm.style.opacity = S.o;
+  elm.style.transform = `translate(${S.tx * kx}${unitX}, ${S.ty * ky}${unitX}) scale(${S.s * S.sx}, ${S.s * S.sy})`;
+  elm.style.clipPath = S.clip || ''; elm.style.webkitMaskImage = elm.style.maskImage = S.mask || ''; elm.style.filter = S.filter || '';
+}
+let lastTr = 'dissolve';
+// miniaturas animadas dos painéis Transições e Animação (só mexem com o rato por cima)
+function hoverLoop(b, paint, rest) {
+  paint(b, rest);
+  b.onmouseenter = () => { const t0 = performance.now(); const step = now => { if (!b.matches(':hover') || !b.isConnected) return paint(b, rest); paint(b, ((now - t0) % 1700) / 1700); requestAnimationFrame(step); }; requestAnimationFrame(step); };
+}
+function paintTr(b, k) {
+  const id = b.dataset.tr, p = Math.min(1, k * 1.25), A = $('.a', b), B = $('.b', b);
+  if (id === 'none') { A.style.opacity = p < 0.5 ? 1 : 0; B.style.opacity = p < 0.5 ? 0 : 1; return; }
+  styleTr(B, trStyle(id, p, 'in')); styleTr(A, TRANSITIONS.find(x => x.id === id)?.both ? trStyle(id, p, 'out') : trStyle('', 0, 'out'));
+}
+function paintAn(b, k) {
+  const i = $('i', b), w = b.querySelector('.an-prev').clientWidth || 60, hh = b.querySelector('.an-prev').clientHeight || 34, kind = b.dataset.an, id = b.dataset.v;
+  const L = 2.4, lt = kind === 'out' ? L - 1.3 + k * 1.3 : kind === 'loop' ? k * 3.4 : k * 1.3;
+  const A = id ? animAt(kind === 'in' ? { in: id, inDur: 1 } : kind === 'out' ? { out: id, outDur: 1 } : { loop: id }, Math.min(L, lt), L) : { dx: 0, dy: 0, s: 1, r: 0, o: 1 };
+  i.style.opacity = A.o; i.style.transform = `translate(${A.dx * w}px, ${A.dy * hh}px) scale(${A.s}) rotate(${A.r}deg)`;
+}
+const selVideo = () => [...sel].map(id => findClip(id)).filter(r => r.c && r.t?.kind === 'video');
+function setAnim(c, k, v) { c.anim = { ...(c.anim || {}), [k]: v || undefined }; if (!hasAnim(c.anim)) c.anim = null; }
+const PANZOOM = { zin: ['Aproximar', [1, 1.18], null], zout: ['Afastar', [1.18, 1], null], pl: ['Panorâmica ←', [1.2, 1.2], ['x', 0.08, -0.08]], pr: ['Panorâmica →', [1.2, 1.2], ['x', -0.08, 0.08]], pu: ['Panorâmica ↑', [1.2, 1.2], ['y', 0.08, -0.08]], pd: ['Panorâmica ↓', [1.2, 1.2], ['y', -0.08, 0.08]] };
+function panZoom(c, k) {
+  const [, [s0, s1], mv] = PANZOOM[k], L = r3(len(c));
+  c.keyframes = { scale: [{ t: 0, v: s0 }, { t: L, v: s1 }] };
+  if (mv) c.keyframes[mv[0]] = [{ t: 0, v: mv[1] }, { t: L, v: mv[2] }];
+}
 const CAPTION_STYLES = { bold: 'NEGRITO', clean: 'Limpo', box: 'Caixa', karaoke: 'KARAOKE', minimal: 'Mínimo' };
 const CAP_CSS = {
   bold: { weight: 900, color: '#fff', hi: '#FFD23F', stroke: 6, up: true },
@@ -138,7 +172,7 @@ function layout() {
   </div>
   <div class="ed-main">
     <aside class="ed-left">
-      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['anim', 'Animação'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="ed-pane" id="lpane"></div>
     </aside>
     <section class="ed-center">
@@ -246,15 +280,52 @@ function renderLeft() {
   } else if (leftTab === 'mcam' && P.multicam) {
     renderMulticam(pane);
   } else if (leftTab === 'trans') {
-    const c = selectedClip();
-    pane.innerHTML = `<p class="muted" style="margin-top:0">${c && c.t.kind === 'video' ? 'Aplica uma transição à entrada do clip selecionado:' : 'Seleciona um clip de vídeo na linha de tempo e escolhe a transição de entrada.'}</p>
-      <div class="preset-list">${TRANSITIONS.map(([k, l]) => `<button data-tr="${k}" ${c && c.t.kind === 'video' ? '' : 'disabled'}><b>${l}</b><small>${{ none: 'Sem transição', dissolve: 'Funde com o clip anterior', black: 'Entra a partir do preto', slide: 'Entra a deslizar da direita', zoom: 'Entra com um zoom suave' }[k]}</small></button>`).join('')}</div>
-      <label class="field" style="margin-top:10px"><span>Duração da transição (s)</span><input type="number" id="trDur" value="${c?.c.transition?.dur || 0.6}" min="0.1" max="3" step="0.1"></label>
-      <button class="btn sm" id="trAll" style="margin-top:8px">Aplicar a todos os cortes da pista</button>`;
+    const vs = selVideo(), c = vs[0];
+    const cur = vs.length === 1 ? (trOf(c.c)?.id || 'none') : null;
+    const tile = (id, label) => `<button class="tr-tile ${cur === id ? 'on' : ''}" data-tr="${id}" title="${label}" ${vs.length ? '' : 'disabled'}><span class="tr-prev"><i class="a">A</i><i class="b">B</i></span><small>${label}</small></button>`;
+    pane.innerHTML = `<p class="muted" style="margin-top:0">${vs.length ? (vs.length > 1 ? `Escolhe a transição de entrada dos ${vs.length} clips selecionados.` : 'Escolhe a transição de entrada do clip selecionado. Passa o rato por cima para ver.') : 'Seleciona um vídeo ou uma imagem na linha de tempo (Shift para vários) e escolhe a transição de entrada.'}</p>
+      <label class="field"><span>Duração da transição (s)</span><input type="number" id="trDur" value="${c?.c.transition?.dur || 0.6}" min="0.1" max="3" step="0.1"></label>
+      <div class="tr-grid">${tile('none', 'Corte seco')}</div>
+      ${TR_GROUPS.map(([g, gl]) => `<h4 class="tr-h">${gl}</h4><div class="tr-grid">${TRANSITIONS.filter(x => x.group === g).map(x => tile(x.id, x.label)).join('')}</div>`).join('')}
+      <div class="actions" style="margin-top:12px"><button class="btn sm" id="trAll">Aplicar «${esc(TRANSITIONS.find(x => x.id === lastTr)?.label || 'Dissolver')}» a todos os cortes</button><button class="btn sm" id="trRnd">Aleatórias em todos os cortes</button><button class="btn sm" id="trNone">Tirar todas</button></div>`;
+    $$('.tr-tile', pane).forEach(b => hoverLoop(b, paintTr, 0.42));
     pane.onclick = e => {
-      const b = e.target.closest('[data-tr]'); const d = Number($('#trDur', pane).value) || 0.6;
-      if (b && c) mutate(() => { c.c.transition = b.dataset.tr === 'none' ? null : { type: b.dataset.tr, dur: d }; });
-      if (e.target.id === 'trAll') { const cc = selectedClip(); const t = cc?.t || P.tracks.find(x => x.kind === 'video'); mutate(() => { t.clips.sort((a, b) => a.start - b.start).forEach((x, i) => { if (i) x.transition = { type: 'dissolve', dur: d }; }); }); toast('Dissolver aplicado a todos os cortes'); }
+      const d = clamp(Number($('#trDur', pane).value) || 0.6, 0.1, 3);
+      const b = e.target.closest('[data-tr]');
+      if (b && vs.length) { const v = b.dataset.tr; if (v !== 'none') lastTr = v; mutate(() => { for (const r of vs) r.c.transition = v === 'none' ? null : { type: v, dur: d }; }); return; }
+      const all = fn => { const t = c?.t || P.tracks.find(x => x.kind === 'video'); if (!t) return; mutate(() => { t.clips.sort((a, b) => a.start - b.start).forEach((x, i) => { if (i) x.transition = fn(); }); }); };
+      if (e.target.id === 'trAll') { all(() => ({ type: lastTr, dur: d })); toast('Transição aplicada a todos os cortes da pista'); }
+      if (e.target.id === 'trRnd') { all(() => ({ type: randomTransition(), dur: d })); toast('Transições aleatórias em todos os cortes'); }
+      if (e.target.id === 'trNone') { all(() => null); toast('Transições retiradas'); }
+    };
+  } else if (leftTab === 'anim') {
+    const vs = selVideo(), A = vs.length === 1 ? (vs[0].c.anim || {}) : {};
+    const tiles = (kind, list) => [{ id: '', label: 'Nenhuma' }, ...list].map(x => `<button class="an-tile ${(A[kind] || '') === x.id && vs.length === 1 ? 'on' : ''}" data-an="${kind}" data-v="${x.id}" ${vs.length ? '' : 'disabled'}><span class="an-prev"><i></i></span><small>${x.label}</small></button>`).join('');
+    const dur = (id, v) => `<label class="field inline"><span>Duração (s)</span><input type="number" id="${id}" value="${v}" min="0.1" max="5" step="0.1"></label>`;
+    pane.innerHTML = `<p class="muted" style="margin-top:0">${vs.length ? (vs.length > 1 ? `Anima os ${vs.length} clips selecionados.` : 'Anima o clip selecionado. Passa o rato por cima para ver.') : 'Seleciona uma imagem ou um vídeo na linha de tempo (Shift para vários) e escolhe como entra, sai ou se mexe.'}</p>
+      <h4 class="tr-h">Entrada</h4>${dur('anInD', A.inDur || 0.8)}<div class="tr-grid">${tiles('in', ANIM_IN)}</div>
+      <h4 class="tr-h">Saída</h4>${dur('anOutD', A.outDur || 0.8)}<div class="tr-grid">${tiles('out', ANIM_OUT)}</div>
+      <h4 class="tr-h">Contínua (todo o clip)</h4><div class="tr-grid">${tiles('loop', ANIM_LOOP)}</div>
+      <h4 class="tr-h">Panorâmica e zoom</h4><div class="actions">${Object.entries(PANZOOM).map(([k, [l]]) => `<button class="btn sm" data-pz="${k}" ${vs.length ? '' : 'disabled'}>${l}</button>`).join('')}<button class="btn sm" data-pz="" ${vs.length ? '' : 'disabled'}>Sem panorâmica</button></div>
+      <div class="actions" style="margin-top:12px"><button class="btn sm" id="anImgs" ${vs.length === 1 ? '' : 'disabled'}>Usar esta animação em todas as imagens</button><button class="btn sm" id="anClear" ${vs.length ? '' : 'disabled'}>Tirar animações</button></div>`;
+    $$('.an-tile', pane).forEach(b => hoverLoop(b, paintAn, 0));
+    pane.onclick = e => {
+      const b = e.target.closest('[data-an]');
+      const di = clamp(Number($('#anInD', pane).value) || 0.8, 0.1, 5), dO = clamp(Number($('#anOutD', pane).value) || 0.8, 0.1, 5);
+      if (b && vs.length) { mutate(() => { for (const r of vs) { setAnim(r.c, b.dataset.an, b.dataset.v); if (r.c.anim) { if (r.c.anim.in) r.c.anim.inDur = di; if (r.c.anim.out) r.c.anim.outDur = dO; } } }); return; }
+      const pz = e.target.closest('[data-pz]');
+      if (pz && vs.length) { mutate(() => { for (const r of vs) { if (pz.dataset.pz) panZoom(r.c, pz.dataset.pz); else r.c.keyframes = null; } }); return; }
+      if (e.target.id === 'anClear') mutate(() => { for (const r of vs) { r.c.anim = null; } });
+      if (e.target.id === 'anImgs' && vs[0]) {
+        const src = vs[0].c.anim; let n = 0;
+        mutate(() => { for (const t of P.tracks) if (t.kind === 'video') for (const x of t.clips) if (assetById(x.assetId)?.kind === 'image') { x.anim = src ? { ...src } : null; n++; } });
+        toast(`Animação aplicada a ${n} ${n === 1 ? 'imagem' : 'imagens'}`);
+      }
+    };
+    pane.onchange = e => { // mudar a duração atualiza os clips selecionados
+      if (!['anInD', 'anOutD'].includes(e.target.id) || !vs.length) return;
+      const v = clamp(Number(e.target.value) || 0.8, 0.1, 5);
+      mutate(() => { for (const r of vs) if (r.c.anim) r.c.anim[e.target.id === 'anInD' ? 'inDur' : 'outDur'] = v; });
     };
   } else if (leftTab === 'captions') {
     const cap = P.captions || (P.captions = { enabled: false, style: 'bold', size: 64 });
@@ -464,8 +535,14 @@ function renderInspector() {
       ${a?.hasTrack ? '' : `<div class="panel-box"><span>Ainda não analisei os rostos deste vídeo.</span><button class="btn sm primary" data-x="track">Analisar agora</button></div>`}` : ''}
       ${srow('Ajuste', 'rfo', -0.5, 0.5, 0.01, c.reframe?.offset || 0)}
       <span class="hint">O enquadramento segue o rosto (ou o objeto) com movimento suave e cortes nas mudanças de plano. "Ajuste" desloca a janela manualmente.</span></section>` : ''}
+    ${t.kind === 'video' ? `<section><span class="sec">Animação <button class="link" data-x="animTab">Ver todas</button></span>
+      <label class="field"><span>Entrada</span><select id="anIn">${animOptions(ANIM_IN, c.anim?.in)}</select></label>
+      ${c.anim?.in ? srow('Duração', 'anid', 0.1, 5, 0.1, c.anim.inDur || 0.8) : ''}
+      <label class="field"><span>Saída</span><select id="anOut">${animOptions(ANIM_OUT, c.anim?.out)}</select></label>
+      ${c.anim?.out ? srow('Duração', 'anod', 0.1, 5, 0.1, c.anim.outDur || 0.8) : ''}
+      <label class="field"><span>Contínua</span><select id="anLoop">${animOptions(ANIM_LOOP, c.anim?.loop)}</select></label></section>` : ''}
     <section><span class="sec">Transição e fades</span>
-      <select id="trn">${TRANSITIONS.map(([k, l]) => `<option value="${k}" ${(c.transition?.type || 'none') === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <select id="trn">${trOptions(trOf(c)?.id || 'none')}</select>
       ${srow('Duração', 'trd', 0.1, 3, 0.1, c.transition?.dur || 0.6)}${srow('Fade entrada', 'fi', 0, 5, 0.1, c.fadeIn || 0)}${srow('Fade saída', 'fo', 0, 5, 0.1, c.fadeOut || 0)}</section>
     <section><span class="sec">Cor e imagem <button class="link" data-x="autoColor">✦ Auto</button></span>
       ${c.enhance ? `${srow('Exposição', 'ex', -1, 1, 0.01, c.enhance.exposure || 0)}${srow('Contraste', 'co', -0.5, 0.8, 0.01, c.enhance.contrast ?? 0.25)}${srow('Saturação', 'sa', 0, 2, 0.01, c.enhance.saturation ?? 1)}${srow('Temperatura', 'te', -1, 1, 0.01, c.enhance.warmth || 0)}${srow('Ruído', 'dn', 0, 10, 0.1, c.enhance.denoise || 0)}
@@ -533,6 +610,8 @@ function renderInspector() {
   bindSrow(box, 'mf', v => set(() => M().feather = v));
   chk('minv', v => M().invert = v);
   selc('trn', v => c.transition = v === 'none' ? null : { type: v, dur: c.transition?.dur || 0.6 });
+  selc('anIn', v => setAnim(c, 'in', v)); selc('anOut', v => setAnim(c, 'out', v)); selc('anLoop', v => setAnim(c, 'loop', v));
+  bindSrow(box, 'anid', v => set(() => { if (c.anim) c.anim.inDur = v; })); bindSrow(box, 'anod', v => set(() => { if (c.anim) c.anim.outDur = v; }));
   selc('look', v => E().look = v); selc('lut', v => c.lut = v || null); selc('aeq', v => (c.audioFx ||= {}).eq = v || null);
   box.onclick = async e => {
     const cmd = e.target.closest('[data-cmd]'); if (cmd) return command(cmd.dataset.cmd);
@@ -546,6 +625,7 @@ function renderInspector() {
     if (x === 'kbIn') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1 }, { t: r3(len(c)), v: 1.18 }] }; });
     if (x === 'kbOut') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1.18 }, { t: r3(len(c)), v: 1 }] }; });
     if (x === 'kfClear') mutate(() => { c.keyframes = null; });
+    if (x === 'animTab') { leftTab = 'anim'; $$('#ltabs button', el).forEach(b => b.classList.toggle('on', b.dataset.t === 'anim')); renderLeft(); }
     if (x === 'track') requestTrack(a);
     if (x === 'drawMask') drawMask(c);
     if (x === 'trackObj') pickObject(c, a);
@@ -772,7 +852,7 @@ function onTlDown(e) {
   else if (!sel.has(id)) { sel.clear(); sel.add(id); }
   if (c.group) for (const tt of P.tracks) for (const cc of tt.clips) if (cc.group === c.group) sel.add(cc.id);
   $$('.clip', el).forEach(x => x.classList.toggle('sel', sel.has(x.dataset.clip)));
-  renderInspector(); if (leftTab === 'trans') renderLeft();
+  renderInspector(); if (leftTab === 'trans' || leftTab === 'anim') renderLeft();
   if (t.locked || c.locked) return;
   const edge = e.target.classList.contains('eh') ? (e.target.classList.contains('l') ? 'l' : 'r') : null;
   const x0 = e.clientX; const before = JSON.stringify(P); let moved = false;
@@ -873,6 +953,7 @@ async function openImageAdd() {
     <label class="check" data-toendf hidden><input type="checkbox" data-toend checked> Até ao fim do vídeo</label>
     <label class="check" data-fitf><input type="checkbox" data-fit checked> Mostrar a imagem inteira (sem cortar)</label>
     <label class="check" data-kbf><input type="checkbox" data-kb> Zoom lento (Ken Burns)</label>
+    <label class="field" data-trnf><span>Transição</span><select data-trn><option value="">Corte seco</option><option value="random">Aleatória (uma diferente em cada)</option>${trOptions('').replace('<option value="none">Corte seco</option>', '')}</select></label>
     <p class="hint" data-why></p>
   </div>`);
   const $b = s => body.querySelector(s);
@@ -883,7 +964,7 @@ async function openImageAdd() {
     const n = picked.size;
     $b('[data-why]').textContent = n ? `${n} imagem${n > 1 ? 'ns' : ''} a partir de ${fmtTC(playhead, P.fps)}${n > 1 ? ', uma a seguir à outra' : ''}.` : 'Escolhe pelo menos uma imagem.';
     $b('[data-cornerf]').hidden = $b('[data-toendf]').hidden = mode !== 'logo';
-    $b('[data-fitf]').hidden = $b('[data-kbf]').hidden = mode === 'logo';
+    $b('[data-fitf]').hidden = $b('[data-kbf]').hidden = $b('[data-trnf]').hidden = mode === 'logo';
     $b('[data-dur]').disabled = mode === 'logo' && $b('[data-toend]').checked;
   };
   const add = async files => { const r = (await uploadFiles(files.filter(f => /^image\//.test(f.type) || /\.(heic|webp|png|jpe?g|gif|tiff?|bmp)$/i.test(f.name)))).filter(a => a?.id && a.kind === 'image'); r.forEach(a => picked.add(a.id)); draw(); };
@@ -900,7 +981,7 @@ async function openImageAdd() {
   if (!ok) return;
   const order = imgs().map(a => a.id).filter(id => picked.has(id)).reverse(); // pela ordem em que foram importadas
   let made = [];
-  mutate(() => { made = placeImages(P, order, { t: playhead, mode, corner, dur: Number($b('[data-dur]').value) || 4, toEnd: $b('[data-toend]').checked, fit: $b('[data-fit]').checked ? 'fit' : 'fill', kenBurns: $b('[data-kb]').checked }, uid); sel = new Set(made); });
+  mutate(() => { made = placeImages(P, order, { t: playhead, mode, corner, dur: Number($b('[data-dur]').value) || 4, toEnd: $b('[data-toend]').checked, fit: $b('[data-fit]').checked ? 'fit' : 'fill', kenBurns: $b('[data-kb]').checked, transition: $b('[data-trn]').value }, uid); sel = new Set(made); });
   toast(mode === 'slide' ? 'Imagem inserida entre planos' : mode === 'logo' ? 'Logótipo acrescentado' : 'Imagem por cima do vídeo');
 }
 function splitAt(t) {
@@ -1103,8 +1184,11 @@ function renderStage(fromLoop) {
   let z = 1; const blurBoxes = [];
   for (const tr of P.tracks) {
     if (tr.kind !== 'video' || tr.hidden) continue;
-    for (const c of tr.clips) {
-      const ce = end(c); if (t < c.start || t >= ce) continue;
+    // por ordem de início; o clip anterior continua por baixo durante a transição do seguinte (como na exportação)
+    const cs = [...tr.clips].sort((a, b) => a.start - b.start), tailOf = new Map();
+    for (let i = 1; i < cs.length; i++) { const d = trOf(cs[i]); if (needsTail(d) && Math.abs(end(cs[i - 1]) - cs[i].start) < 0.05) tailOf.set(cs[i - 1].id, d); }
+    for (const c of cs) {
+      const ce = end(c), nx = tailOf.get(c.id); if (t < c.start || t >= ce + (nx?.dur || 0)) continue;
       const a = assetById(c.assetId); if (!a) continue;
       const kind = a.kind === 'image' ? 'image' : 'video';
       const m = getMedia(c, a, kind); active.add(c.id);
@@ -1117,19 +1201,21 @@ function renderStage(fromLoop) {
       const fpv = c.follow?.points?.length ? pointAt(c.follow.points, t) : null; if (fpv) { x = fpv.x - 0.5; y = fpv.y - 0.5; }
       if (c.blur && kind === 'video') blurBoxes.push({ c, a, z, srcT: c.in + lt * sp });
       let op = c.opacity ?? 1;
-      const tdr = c.transition?.dur || 0.5;
-      if (c.transition?.type === 'dissolve' && lt < tdr) op *= lt / tdr;
-      if (c.transition?.type === 'black' && lt < tdr) op *= lt / tdr;
-      if (c.transition?.type === 'slide' && lt < tdr) x += 1 - lt / tdr;
-      if (c.transition?.type === 'zoom' && lt < tdr) scale *= 1.15 - 0.15 * lt / tdr;
+      // transição de entrada deste clip, ou de saída (cauda) quando o seguinte entra com uma «both»
+      const D = trOf(c);
+      const S = D && lt < D.dur ? trStyle(D.id, lt / D.dur, 'in') : nx && t >= ce ? trStyle(nx.both ? nx.id : '', (t - ce) / nx.dur, 'out') : null;
+      const AN = animAt(c.anim, Math.min(lt, ce - c.start), ce - c.start);
+      x += AN.dx + (S?.tx || 0); y += AN.dy + (S?.ty || 0); scale *= AN.s * (S?.s ?? 1); op *= AN.o * (S?.o ?? 1);
       if (c.fadeIn && lt < c.fadeIn) op *= lt / c.fadeIn;
-      if (c.fadeOut && ce - t < c.fadeOut) op *= (ce - t) / c.fadeOut;
+      if (c.fadeOut && ce - t < c.fadeOut) op *= Math.max(0, ce - t) / c.fadeOut;
       layer.style.opacity = op;
-      layer.style.transform = `translate(${x * sw}px, ${y * sh}px) scale(${scale}) rotate(${c.transform?.rotation || 0}deg)`;
+      layer.style.transform = `translate(${x * sw}px, ${y * sh}px) scale(${scale * (S?.sx ?? 1)}, ${scale * (S?.sy ?? 1)}) rotate(${(c.transform?.rotation || 0) + AN.r}deg)`;
       placeMedia(m, c, a);
       layer.style.mixBlendMode = { screen: 'screen', multiply: 'multiply', overlay: 'overlay', softlight: 'soft-light', lighten: 'lighten', darken: 'darken', addition: 'plus-lighter', difference: 'difference' }[c.blend] || '';
       applyMaskCSS(m, hasCrop(c.crop) ? null : c.mask); applyMaskCSS(layer, hasCrop(c.crop) ? c.mask : null);
-      if (c.enhance) m.style.filter = `brightness(${1 + (c.enhance.exposure || 0) * 0.5}) contrast(${1 + (c.enhance.contrast ?? 0.25) * 0.5}) saturate(${c.enhance.saturation ?? 1}) sepia(${Math.max(0, c.enhance.warmth || 0) * 0.25})`; else m.style.filter = '';
+      layer.style.clipPath = S?.clip || ''; if (S?.mask) layer.style.webkitMaskImage = layer.style.maskImage = S.mask;
+      const fx = c.enhance ? `brightness(${1 + (c.enhance.exposure || 0) * 0.5}) contrast(${1 + (c.enhance.contrast ?? 0.25) * 0.5}) saturate(${c.enhance.saturation ?? 1}) sepia(${Math.max(0, c.enhance.warmth || 0) * 0.25})` : '';
+      m.style.filter = [fx, S?.filter].filter(Boolean).join(' ');
       // reenquadramento: posição da janela
       if (kind === 'video' && c.reframe?.mode && c.reframe.mode !== 'off' && c.fit !== 'fit') {
         const tk = tracks.get(a.id);

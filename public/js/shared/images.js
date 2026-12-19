@@ -1,5 +1,6 @@
 // Acrescentar imagens a um projeto: entre planos (ecrã inteiro), por cima do vídeo, ou como logótipo num canto.
 // Funções puras sobre o projeto (usadas pelo editor e pelos testes).
+import { randomTransition } from './transitions.js';
 
 const EPS = 0.001;
 const r3 = v => Math.round(v * 1000) / 1000;
@@ -19,7 +20,7 @@ export function cornerTransform(corner = 'tr', scale = LOGO_SCALE, W = 16, H = 9
 
 /**
  * Coloca imagens no projeto a partir do instante t.
- * opts: { mode: 'slide'|'over'|'logo', dur, toEnd, corner, kenBurns, fit: 'fit'|'fill' }
+ * opts: { mode: 'slide'|'over'|'logo', dur, toEnd, corner, kenBurns, fit: 'fit'|'fill', transition: id | 'random' | '' }
  * Devolve os ids dos clips criados.
  */
 export function placeImages(P, assetIds, opts, uid) {
@@ -58,12 +59,16 @@ export function placeImages(P, assetIds, opts, uid) {
     }
   }
   const made = [];
+  const trn = opts.transition ? () => ({ type: opts.transition === 'random' ? randomTransition() : opts.transition, dur: Math.min(0.8, dur / 3) }) : null;
   ids.forEach((aid, k) => {
     const c = { id: uid(), assetId: aid, start: r3(t + k * dur), in: 0, out: r3(dur), fit: opts.fit === 'fill' ? 'fill' : 'fit' };
     if (mode === 'logo') { c.fit = 'fit'; c.transform = cornerTransform(corner, LOGO_SCALE, P.width, P.height); }
     if (kenBurns && mode !== 'logo') c.keyframes = { scale: [{ t: 0, v: 1 }, { t: r3(dur), v: 1.12 }] };
     if (mode === 'over' && ids.length === 1) { c.fadeIn = 0.3; c.fadeOut = 0.3; }
+    if (trn && mode !== 'logo' && (mode === 'slide' || k > 0)) c.transition = trn();
     tr.clips.push(c); made.push(c.id);
   });
+  // entre planos: o vídeo que continua depois das imagens também entra com a transição
+  if (trn && mode === 'slide') { const nx = tr.clips.find(c => Math.abs(c.start - (t + total)) < EPS && !made.includes(c.id)); if (nx) nx.transition = trn(); }
   return made;
 }

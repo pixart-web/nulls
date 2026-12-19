@@ -95,6 +95,13 @@ test('converter recusa o que não faz sentido e diz porquê', async () => {
   await waitJob(r.jobs[0].id);
 });
 
+test('fotografia JPG tem miniatura', async () => {
+  const jpg = path.join(TMP, 'foto.jpg'); ff(['-f', 'lavfi', '-i', 'color=c=0x2a6fdb:s=600x400', '-frames:v', '1', jpg]);
+  const [I] = await api('/api/assets/import-paths', { method: 'POST', body: { paths: [jpg] } });
+  const r = await fetch(`${base}/api/assets/${I.id}/thumb`);
+  assert.equal(r.status, 200); assert.match(r.headers.get('content-type'), /jpeg/);
+});
+
 // API local: só a própria app e programas deste Mac (CLAUDE-P02-001)
 const raw = (p, { method = 'GET', headers = {}, body } = {}) => new Promise((resolve, reject) => {
   const u = new URL(base + p);

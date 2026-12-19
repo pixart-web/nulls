@@ -5,6 +5,7 @@ import { newProjectDialog, STATUS_LABEL } from './home.js';
 import { rebuildProgram, addCut, autoCuts } from '../shared/multicam.js';
 import { hasCrop, cropToBox, placeSource, halfCrop, cropSize } from '../shared/crop.js';
 import { cropTool } from './crop-tool.js';
+import { placeImages, cornerTransform, LOGO_SCALE } from '../shared/images.js';
 import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
 // ---------- utilitários do modelo ----------
@@ -13,6 +14,7 @@ const end = c => c.start + len(c);
 const tEnd = (t, c) => t.kind === 'text' ? c.start + c.dur : end(c);
 const r3 = v => Math.round(v * 1000) / 1000;
 const ICON = {
+  image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>',
   crop: '<svg viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg>',
   eye: '<svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>',
   eyeoff: '<svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-3.2 4.1M6.6 6.6A17 17 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/></svg>',
@@ -158,6 +160,7 @@ function layout() {
     <div class="tl-bar">
       <button class="icon-btn" data-cmd="split" title="Dividir no cursor (S)">${ICON.split}</button>
       <button class="icon-btn" data-cmd="crop" title="Recortar a imagem (C)">${ICON.crop}</button>
+      <button class="icon-btn" data-cmd="addImage" title="Acrescentar imagem ao vídeo (I)">${ICON.image}</button>
       <button class="icon-btn" data-cmd="delete" title="Apagar (⌫)">${ICON.del}</button>
       <button class="icon-btn" data-cmd="rdelete" title="Apagar e fechar espaço (⇧⌫)">${ICON.ripple}</button>
       <button class="icon-btn" data-cmd="dup" title="Duplicar (⌘D)">${ICON.dup}</button>
@@ -418,6 +421,11 @@ function renderInspector() {
     <section><span class="title">${esc(a?.name || 'Ficheiro em falta')}</span>
       <span class="muted" style="font-size:12px">${KIND_LABEL[a?.kind] || ''} · início ${fmtTC(c.start, P.fps)} · duração ${fmtT(len(c), 1)}${isImg ? '' : ` · origem ${fmtT(c.in, 1)}–${fmtT(c.out, 1)}`}</span>
       <div class="actions"><button class="btn sm" data-cmd="split">Dividir</button><button class="btn sm" data-cmd="dup">Duplicar</button>${!isAud && a?.info?.audio ? '<button class="btn sm" data-x="detach">Separar áudio</button>' : ''}<button class="btn sm danger" data-cmd="delete">Apagar</button></div></section>
+    ${isImg ? `<section><span class="sec">Imagem</span>
+      <label class="field"><span>Duração (segundos)</span><input type="number" id="imgDur" min="0.5" step="0.5" value="${r3(len(c))}"></label>
+      <div class="actions"><button class="btn sm" data-x="imgToEnd">Até ao fim do vídeo</button></div>
+      <span class="muted" style="font-size:12px">Logótipo no canto</span>
+      <div class="seg small" id="imgCorner">${[['tl', '↖'], ['tr', '↗'], ['bl', '↙'], ['br', '↘']].map(([v, l]) => `<button data-v="${v}" title="${{ tl: 'Em cima à esquerda', tr: 'Em cima à direita', bl: 'Em baixo à esquerda', br: 'Em baixo à direita' }[v]}">${l}</button>`).join('')}</div></section>` : ''}
     ${!isImg ? `<section><span class="sec">Velocidade</span>
       <div class="seg small" id="spd">${[0.25, 0.5, 1, 1.5, 2, 4].map(v => `<button data-v="${v}" class="${(c.speed || 1) === v ? 'on' : ''}">${v}×</button>`).join('')}</div>
       <label class="check"><input type="checkbox" id="rev" ${c.reverse ? 'checked' : ''}> Reprodução inversa</label>
@@ -500,6 +508,9 @@ function renderInspector() {
   const segBind = (id, fn) => { const s2 = $('#' + id, box); if (s2) s2.onclick = e => { const b = e.target.closest('button'); if (b) mutate(() => fn(b.dataset.v)); }; };
   segBind('spd', v => { const old = c.speed || 1, nv = Number(v); c.speed = nv; void old; });
   segBind('fit', v => c.fit = v);
+  segBind('imgCorner', v => { c.fit = 'fit'; c.crop = null; c.keyframes = null; c.transform = cornerTransform(v, c.transform?.scale && c.transform.scale < 0.6 ? c.transform.scale : LOGO_SCALE, P.width, P.height); });
+  const imgDur = $('#imgDur', box);
+  if (imgDur) imgDur.onchange = () => { const v = Math.max(0.5, Number(imgDur.value) || 4); setImageDur(t, c, v); };
   segBind('rfm', v => { c.reframe = { ...(c.reframe || {}), mode: v }; if (v === 'auto' && !a?.hasTrack) requestTrack(a); });
   segBind('rfp', v => c.reframe.prefer = v);
   const chk = (id, fn) => { const i = $('#' + id, box); if (i) i.onchange = () => mutate(() => fn(i.checked)); };
@@ -531,6 +542,7 @@ function renderInspector() {
     if (x === 'splitR') mutate(() => { c.fit = 'fit'; c.reframe = null; c.transform = { scale: 1, x: 0.25 }; c.crop = halfCrop(a?.info?.displayWidth || a?.info?.width || P.width, a?.info?.height || P.height, P.width, P.height); keepAngleCrop(c); });
     if (x === 'reset') mutate(() => { c.transform = {}; c.crop = null; c.opacity = 1; c.keyframes = null; c.fit = 'fill'; keepAngleCrop(c); });
     if (x === 'cropClear') mutate(() => { c.crop = null; keepAngleCrop(c); });
+    if (x === 'imgToEnd') setImageDur(t, c, Math.max(0.5, duration() - c.start));
     if (x === 'kbIn') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1 }, { t: r3(len(c)), v: 1.18 }] }; });
     if (x === 'kbOut') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1.18 }, { t: r3(len(c)), v: 1 }] }; });
     if (x === 'kfClear') mutate(() => { c.keyframes = null; });
@@ -834,6 +846,63 @@ function addText(pr) {
     tr.clips.push(c); sel = new Set([c.id]);
   });
 }
+// muda a duração de uma imagem; com edição com deslocação, empurra o que vem a seguir na mesma pista
+function setImageDur(tr, c, v) {
+  mutate(() => {
+    const old = end(c), d = v - len(c);
+    c.out = r3(c.in + v * (c.speed || 1));
+    if (c.keyframes?.scale?.length) { const k = c.keyframes.scale; k[k.length - 1].t = r3(v); }
+    if (ripple && d) for (const x of tr.clips) if (x !== c && x.start >= old - 0.001) x.start = r3(Math.max(0, x.start + d));
+  });
+}
+// acrescentar imagens: entre planos, por cima do vídeo ou como logótipo
+async function openImageAdd() {
+  const picked = new Set();
+  const imgs = () => store.assets.filter(a => a.kind === 'image' && a.status === 'ready');
+  const body = h(`<div class="imgadd">
+    <div class="row"><span class="sec" style="flex:1">Imagens</span><button class="btn sm" data-pick>Escolher do Mac…</button><input type="file" accept="image/*,.heic" multiple hidden></div>
+    <div class="imgadd-grid"></div>
+    <span class="sec">Como aparece</span>
+    <div class="seg col" data-mode>
+      <button data-v="slide" class="on"><b>Entre planos</b><small>Ocupa o ecrã inteiro no cursor; o resto do vídeo anda para a frente.</small></button>
+      <button data-v="over"><b>Por cima do vídeo</b><small>Tapa o vídeo durante a duração; o som continua.</small></button>
+      <button data-v="logo"><b>Logótipo no canto</b><small>Pequena, num canto, por cima do vídeo. PNG transparente fica sem fundo.</small></button>
+    </div>
+    <div class="grid2"><label class="field"><span>Duração de cada imagem (s)</span><input type="number" data-dur min="0.5" step="0.5" value="4"></label>
+      <div class="field" data-cornerf hidden><span>Canto</span><div class="seg small" data-corner>${[['tl', '↖'], ['tr', '↗'], ['bl', '↙'], ['br', '↘']].map(([v, l]) => `<button data-v="${v}" class="${v === 'tr' ? 'on' : ''}">${l}</button>`).join('')}</div></div></div>
+    <label class="check" data-toendf hidden><input type="checkbox" data-toend checked> Até ao fim do vídeo</label>
+    <label class="check" data-fitf><input type="checkbox" data-fit checked> Mostrar a imagem inteira (sem cortar)</label>
+    <label class="check" data-kbf><input type="checkbox" data-kb> Zoom lento (Ken Burns)</label>
+    <p class="hint" data-why></p>
+  </div>`);
+  const $b = s => body.querySelector(s);
+  let mode = 'slide', corner = 'tr';
+  const draw = () => {
+    const list = imgs();
+    $b('.imgadd-grid').innerHTML = list.map(a => `<label class="imgadd-it ${picked.has(a.id) ? 'on' : ''}" title="${esc(a.name)}"><input type="checkbox" data-id="${a.id}" ${picked.has(a.id) ? 'checked' : ''} aria-label="Escolher ${esc(a.name)}"><span style="background-image:url(/api/assets/${a.id}/thumb)"></span><small>${esc(a.name)}</small></label>`).join('') || '<p class="muted" style="margin:0;grid-column:1/-1">Ainda não tens imagens. Usa «Escolher do Mac…» ou arrasta-as para aqui.</p>';
+    const n = picked.size;
+    $b('[data-why]').textContent = n ? `${n} imagem${n > 1 ? 'ns' : ''} a partir de ${fmtTC(playhead, P.fps)}${n > 1 ? ', uma a seguir à outra' : ''}.` : 'Escolhe pelo menos uma imagem.';
+    $b('[data-cornerf]').hidden = $b('[data-toendf]').hidden = mode !== 'logo';
+    $b('[data-fitf]').hidden = $b('[data-kbf]').hidden = mode === 'logo';
+    $b('[data-dur]').disabled = mode === 'logo' && $b('[data-toend]').checked;
+  };
+  const add = async files => { const r = (await uploadFiles(files.filter(f => /^image\//.test(f.type) || /\.(heic|webp|png|jpe?g|gif|tiff?|bmp)$/i.test(f.name)))).filter(a => a?.id && a.kind === 'image'); r.forEach(a => picked.add(a.id)); draw(); };
+  $b('[data-pick]').onclick = () => $b('input[type=file]').click();
+  $b('input[type=file]').onchange = e => { const f = [...e.target.files]; e.target.value = ''; if (f.length) add(f); };
+  body.addEventListener('dragover', e => e.preventDefault());
+  body.addEventListener('drop', e => { e.preventDefault(); e.stopPropagation(); if (e.dataTransfer.files.length) add([...e.dataTransfer.files]); });
+  body.addEventListener('change', e => { const id = e.target.dataset.id; if (id) { e.target.checked ? picked.add(id) : picked.delete(id); } draw(); });
+  $b('[data-mode]').onclick = e => { const b = e.target.closest('button'); if (!b) return; mode = b.dataset.v; for (const x of $b('[data-mode]').children) x.classList.toggle('on', x === b); draw(); };
+  $b('[data-corner]').onclick = e => { const b = e.target.closest('button'); if (!b) return; corner = b.dataset.v; for (const x of $b('[data-corner]').children) x.classList.toggle('on', x === b); };
+  const sel0 = selectedClip(); if (sel0 && assetById(sel0.c.assetId)?.kind === 'image') picked.add(sel0.c.assetId);
+  draw();
+  const ok = await modal({ title: 'Acrescentar imagem', width: 560, body, actions: [{ label: 'Cancelar', value: false }, { label: 'Acrescentar', primary: true, onClick: () => picked.size ? true : (toast('Escolhe pelo menos uma imagem.', true), false) }] });
+  if (!ok) return;
+  const order = imgs().map(a => a.id).filter(id => picked.has(id)).reverse(); // pela ordem em que foram importadas
+  let made = [];
+  mutate(() => { made = placeImages(P, order, { t: playhead, mode, corner, dur: Number($b('[data-dur]').value) || 4, toEnd: $b('[data-toend]').checked, fit: $b('[data-fit]').checked ? 'fit' : 'fill', kenBurns: $b('[data-kb]').checked }, uid); sel = new Set(made); });
+  toast(mode === 'slide' ? 'Imagem inserida entre planos' : mode === 'logo' ? 'Logótipo acrescentado' : 'Imagem por cima do vídeo');
+}
 function splitAt(t) {
   const targets = sel.size ? [...sel].map(findClip).filter(f => f.c) : P.tracks.filter(tt => !tt.locked).flatMap(tt => tt.clips.map(c => ({ t: tt, c })));
   let n = 0;
@@ -864,6 +933,7 @@ function deleteSel(rippleDel) {
 function command(cmd, btn) {
   if (cmd === 'split') splitAt(playhead);
   if (cmd === 'crop') openCrop();
+  if (cmd === 'addImage') openImageAdd();
   if (cmd === 'delete') deleteSel(ripple);
   if (cmd === 'rdelete') deleteSel(true);
   if (cmd === 'dup') { const ids = [...sel]; if (!ids.length) return; mutate(() => { const ns = new Set(); for (const id of ids) { const { t, c } = findClip(id); if (!c) continue; const nc = structuredClone(c); nc.id = uid(); nc.start = tEnd(t, c); nc.group = null; if (ripple) for (const x of t.clips) if (x.start >= nc.start - 0.001) x.start += tEnd(t, c) - c.start; t.clips.push(nc); ns.add(nc.id); } sel = ns; }); }
@@ -893,6 +963,7 @@ function onKey(e) {
   else if (mod && k.toLowerCase() === 's') { e.preventDefault(); saveNow(); }
   else if (k === 's' || k === 'S') command('split');
   else if (!mod && (k === 'c' || k === 'C')) command('crop');
+  else if (!mod && (k === 'i' || k === 'I')) command('addImage');
   else if (k === 'Backspace' || k === 'Delete') { e.preventDefault(); deleteSel(e.shiftKey || ripple); }
   else if (k === 'm' || k === 'M') command('marker');
   else if (k === 'g' || k === 'G') command('group');
@@ -1038,7 +1109,8 @@ function renderStage(fromLoop) {
       const kind = a.kind === 'image' ? 'image' : 'video';
       const m = getMedia(c, a, kind); active.add(c.id);
       let layer = m.parentElement;
-      if (!layer || !layer.classList.contains('layer')) { layer = h('<div class="layer"></div>'); layer.append(m); st.append(layer); }
+      if (!layer || !layer.classList.contains('layer')) { layer = h('<div class="layer"></div>'); layer.append(m); }
+      if (layer.parentElement !== st) st.append(layer); // o visor pode ter sido redesenhado
       layer.style.zIndex = z++;
       const lt = t - c.start, sp = c.speed || 1;
       let scale = kfAt(c.keyframes?.scale, lt, c.transform?.scale ?? 1), x = kfAt(c.keyframes?.x, lt, c.transform?.x || 0), y = kfAt(c.keyframes?.y, lt, c.transform?.y || 0);

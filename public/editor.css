@@ -170,3 +170,12 @@
 .crop-bar { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; background: var(--bg-2); border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
 .crop-bar label { display: inline-flex; align-items: center; gap: 6px; } .crop-bar select { width: auto; padding: 4px 8px; font-size: 12px; }
 .crop-size { font-variant-numeric: tabular-nums; color: var(--text); }
+
+/* acrescentar imagem */
+.imgadd { display: grid; gap: 10px; }
+.imgadd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; max-height: 220px; overflow: auto; padding: 2px; }
+.imgadd-it { display: grid; gap: 3px; cursor: pointer; border: 1px solid var(--line); border-radius: 8px; padding: 4px; position: relative; }
+.imgadd-it input { position: absolute; top: 8px; left: 8px; accent-color: var(--accent); margin: 0; }
+.imgadd-it span { aspect-ratio: 4/3; border-radius: 5px; background: #000 center/contain no-repeat; }
+.imgadd-it small { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.imgadd-it.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }

@@ -8,12 +8,14 @@ import { cropTool } from './crop-tool.js';
 import { placeImages, cornerTransform, LOGO_SCALE } from '../shared/images.js';
 import { TRANSITIONS, TR_GROUPS, trOf, trStyle, needsTail, randomTransition } from '../shared/transitions.js';
 import { ANIM_IN, ANIM_OUT, ANIM_LOOP, animAt, hasAnim } from '../shared/animations.js';
+import { EFFECTS, FX_GROUPS, effectDef, fxLabel, fxStyle, newFxClip } from '../shared/effects.js';
 import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
 // ---------- utilitários do modelo ----------
 const len = c => (c.out - c.in) / (c.speed || 1);
 const end = c => c.start + len(c);
-const tEnd = (t, c) => t.kind === 'text' ? c.start + c.dur : end(c);
+const timed = t => t.kind === 'text' || t.kind === 'fx'; // clips com início + duração (sem ficheiro)
+const tEnd = (t, c) => timed(t) ? c.start + c.dur : end(c);
 const r3 = v => Math.round(v * 1000) / 1000;
 const ICON = {
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>',
@@ -72,6 +74,109 @@ function paintAn(b, k) {
 }
 const selVideo = () => [...sel].map(id => findClip(id)).filter(r => r.c && r.t?.kind === 'video');
 function setAnim(c, k, v) { c.anim = { ...(c.anim || {}), [k]: v || undefined }; if (!hasAnim(c.anim)) c.anim = null; }
+
+// ---------- efeitos: aproximação no visor e nas miniaturas (a exportação usa os filtros FFmpeg de effects.js) ----------
+let fxCompare = false, fxQuery = '', fxGroup = 'all';
+const fxFav = new Set(JSON.parse(localStorage.getItem('nulls.fxFav') || '[]'));
+const NOISE = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E")`;
+const fxSvgIds = new Map();
+function svgFilterUrl(spec, k) { // filtros SVG para o que o CSS não faz (separar cores, brilho difuso, contornos, posterizar, píxeis)
+  const R = v => Math.round(v * 100) / 100, sc = Math.max(0.05, k);
+  let body = '';
+  if (spec.type === 'rgb') { const dx = R(spec.dx * sc), dy = R(spec.dy * sc); if (Math.abs(dx) + Math.abs(dy) < 0.2) return '';
+    body = `<feColorMatrix in="SourceGraphic" values="1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0" result="r"/><feOffset in="r" dx="${-dx}" dy="${-dy}" result="ro"/><feColorMatrix in="SourceGraphic" values="0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0" result="g"/><feColorMatrix in="SourceGraphic" values="0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 1 0" result="b"/><feOffset in="b" dx="${dx}" dy="${dy}" result="bo"/><feBlend in="ro" in2="g" mode="screen" result="rg"/><feBlend in="rg" in2="bo" mode="screen"/>`; }
+  else if (spec.type === 'glow') { const b = R(spec.blur * sc), q = R(spec.k); if (q < 0.01) return '';
+    body = `<feGaussianBlur in="SourceGraphic" stdDeviation="${b}" result="bl"/><feColorMatrix in="bl" values="${q} 0 0 0 0 0 ${q} 0 0 0 0 0 ${q} 0 0 0 0 0 1 0" result="bk"/><feBlend in="SourceGraphic" in2="bk" mode="${spec.mode}"/>`; }
+  else if (spec.type === 'edges') { const q = R(spec.k); if (q < 0.01) return '';
+    body = `<feConvolveMatrix in="SourceGraphic" order="3" kernelMatrix="-1 -1 -1 -1 8 -1 -1 -1 -1" preserveAlpha="true" result="e"/>${spec.invert ? '<feComponentTransfer in="e" result="e"><feFuncR type="table" tableValues="1 0"/><feFuncG type="table" tableValues="1 0"/><feFuncB type="table" tableValues="1 0"/></feComponentTransfer>' : ''}<feComposite in="e" in2="SourceGraphic" operator="arithmetic" k1="0" k2="${q}" k3="${R(1 - q)}" k4="0"/>`; }
+  else if (spec.type === 'poster') { const q = R(spec.k), n = Math.max(2, spec.n), tv = Array.from({ length: n }, (_, i) => R(i / (n - 1))).join(' '); if (q < 0.01) return '';
+    body = `<feComponentTransfer in="SourceGraphic" result="p"><feFuncR type="discrete" tableValues="${tv}"/><feFuncG type="discrete" tableValues="${tv}"/><feFuncB type="discrete" tableValues="${tv}"/></feComponentTransfer><feComposite in="p" in2="SourceGraphic" operator="arithmetic" k1="0" k2="${q}" k3="${R(1 - q)}" k4="0"/>`; }
+  else if (spec.type === 'pixel') { const z = Math.max(2, Math.round(spec.size * sc * 2)); if (spec.size < 1.5) return '';
+    body = `<feFlood x="${z / 2}" y="${z / 2}" height="1" width="1"/><feComposite width="${z}" height="${z}"/><feTile result="a"/><feComposite in="SourceGraphic" in2="a" operator="in"/><feMorphology operator="dilate" radius="${z / 2}"/>`; }
+  if (!body) return '';
+  let id = fxSvgIds.get(body);
+  if (!id) {
+    let defs = document.getElementById('fxDefs');
+    if (!defs) { defs = h('<svg id="fxDefs" width="0" height="0" style="position:absolute" aria-hidden="true"><defs></defs></svg>'); document.body.append(defs); }
+    if (fxSvgIds.size > 400) { fxSvgIds.clear(); defs.querySelector('defs').innerHTML = ''; }
+    id = `fxf${fxSvgIds.size + 1}`; fxSvgIds.set(body, id);
+    defs.querySelector('defs').insertAdjacentHTML('beforeend', `<filter id="${id}" x="-5%" y="-5%" width="110%" height="110%" color-interpolation-filters="sRGB">${body}</filter>`);
+  }
+  return `url(#${id})`;
+}
+function fxCombine(list, k) {
+  const out = { filter: [], shift: { x: 0, y: 0 }, layers: [] };
+  for (const S of list) {
+    if (!S) continue;
+    if (S.filter) out.filter.push(S.filter);
+    if (S.svg) { const u = svgFilterUrl(S.svg, k); if (u) out.filter.push(u); }
+    if (S.shift) { out.shift.x += S.shift.x || 0; out.shift.y += S.shift.y || 0; }
+    for (const l of S.layers || []) if ((l.o ?? 1) > 0.005) out.layers.push(l);
+  }
+  out.filter = out.filter.join(' ');
+  return out;
+}
+function fxLayerCSS(l, k) {
+  const o = `opacity:${Math.min(1, l.o ?? 1)};`;
+  switch (l.type) {
+    case 'vignette': return o + 'background:radial-gradient(ellipse at center, transparent 45%, rgba(0,0,0,.88) 100%)';
+    case 'grain': return `opacity:${Math.min(1, l.o * 0.6)};background-image:${NOISE};background-size:${Math.max(60, 180 * k * 2)}px;background-position:${Math.round(Math.random() * 180)}px ${Math.round(Math.random() * 180)}px;mix-blend-mode:overlay`;
+    case 'lines': return o + `background:repeating-linear-gradient(0deg, rgba(0,0,0,.55) 0 ${Math.max(1, k * 1.4)}px, transparent ${Math.max(1, k * 1.4)}px ${Math.max(3, k * 5.6)}px)`;
+    case 'bars': return o + `background:linear-gradient(#000 0 0) top/100% ${l.h * 100}% no-repeat, linear-gradient(#000 0 0) bottom/100% ${l.h * 100}% no-repeat`;
+    case 'leak': return o + `mix-blend-mode:screen;background:radial-gradient(circle at ${50 + 45 * Math.cos((l.a || 0) * Math.PI / 180)}% ${50 + 40 * Math.sin((l.a || 0) * Math.PI / 180)}%, rgba(255,122,0,.95), rgba(255,45,111,.55) 35%, transparent 70%)`;
+    case 'fog': return o + `mix-blend-mode:screen;background:radial-gradient(ellipse 60% 40% at ${30 + 10 * Math.sin((l.a || 0) * 0.4)}% 40%, rgba(255,255,255,.7), transparent 70%), radial-gradient(ellipse 50% 35% at ${70 - 10 * Math.cos((l.a || 0) * 0.3)}% 65%, rgba(255,255,255,.6), transparent 70%)`;
+    case 'flash': return o + 'background:#fff';
+    default: return 'display:none';
+  }
+}
+function paintFxLayers(host, layers, k) {
+  let box = host.querySelector(':scope > .fxl');
+  if (!layers.length) { box?.remove(); return; }
+  if (!box) { box = h('<div class="fxl" aria-hidden="true"></div>'); host.append(box); }
+  box.innerHTML = layers.map(l => `<i style="${fxLayerCSS(l, k)}"></i>`).join('');
+}
+// efeitos ativos no instante t (pistas «Efeitos» visíveis)
+function fxActiveAt(t) {
+  if (fxCompare) return [];
+  const out = [];
+  for (const tr of P.tracks) if (tr.kind === 'fx' && !tr.hidden) for (const c of tr.clips) if (t >= c.start && t < c.start + c.dur) out.push(fxStyle(c, t - c.start, { W: P.width, H: P.height }));
+  return out;
+}
+function paintFx(b, k) { // miniatura animada da galeria
+  const d = effectDef(b.dataset.fx); if (!d) return;
+  const prev = $('.fx-prev', b), w = prev.clientWidth || 110;
+  const c = { fx: d.id, amount: 1, params: Object.fromEntries(d.params.map(p => [p.k, p.def])) };
+  const S = fxCombine([fxStyle(c, k * 2.4, { W: P.width, H: P.height })], w / 1280 * 2.5);
+  $('.fx-img', prev).style.filter = S.filter;
+  $('.fx-img', prev).style.transform = `translate(${S.shift.x * w * 3}px, ${S.shift.y * w * 3}px) scale(1.04)`;
+  paintFxLayers(prev, S.layers, w / 1280 * 2.5);
+}
+function fxThumb() { // imagem de amostra para a galeria: o clip selecionado, o primeiro do projeto ou da biblioteca
+  const v = selVideo()[0]?.c || P.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).find(c => assetById(c.assetId)?.thumb);
+  const a = (v && assetById(v.assetId)) || store.assets.find(x => ['video', 'image'].includes(x.kind) && x.thumb && x.status === 'ready');
+  return a?.thumb ? `url(/api/assets/${a.id}/thumb)` : 'linear-gradient(160deg,#f6b26b 0%,#e06666 35%,#3d5a80 70%,#1b2838 100%)';
+}
+function freeFxTrack(s, e) {
+  let tr = P.tracks.find(x => x.kind === 'fx' && !x.locked && !x.clips.some(c => c.start < e - 0.001 && c.start + c.dur > s + 0.001));
+  if (!tr) {
+    tr = { id: uid(), kind: 'fx', name: `Efeitos${P.tracks.some(x => x.kind === 'fx') ? ' ' + (P.tracks.filter(x => x.kind === 'fx').length + 1) : ''}`, clips: [] };
+    const i = P.tracks.findIndex(x => x.kind === 'text'); P.tracks.splice(i < 0 ? P.tracks.length : i, 0, tr);
+  }
+  return tr;
+}
+// aplica um efeito: cobre os clips selecionados, ou do ponto t até ao fim do vídeo
+function addEffect(id, t0, trackId) {
+  const vs = selVideo(); let s = Math.max(0, t0), d;
+  if (vs.length && trackId == null) { s = Math.min(...vs.map(r => r.c.start)); d = Math.max(...vs.map(r => end(r.c))) - s; }
+  else { const D = duration(); d = D > s + 0.5 ? D - s : 5; }
+  let made = null;
+  mutate(() => {
+    let tr = trackId && P.tracks.find(x => x.id === trackId && x.kind === 'fx' && !x.locked && !x.clips.some(c => c.start < s + d - 0.001 && c.start + c.dur > s + 0.001));
+    if (!tr) tr = freeFxTrack(s, s + d);
+    made = newFxClip(id, r3(s), r3(d), uid()); tr.clips.push(made); sel = new Set([made.id]);
+  });
+  toast(`Efeito «${fxLabel(id)}» aplicado${vs.length && trackId == null ? ' ao clip selecionado' : ''}`);
+}
 const PANZOOM = { zin: ['Aproximar', [1, 1.18], null], zout: ['Afastar', [1.18, 1], null], pl: ['Panorâmica ←', [1.2, 1.2], ['x', 0.08, -0.08]], pr: ['Panorâmica →', [1.2, 1.2], ['x', -0.08, 0.08]], pu: ['Panorâmica ↑', [1.2, 1.2], ['y', 0.08, -0.08]], pd: ['Panorâmica ↓', [1.2, 1.2], ['y', -0.08, 0.08]] };
 function panZoom(c, k) {
   const [, [s0, s1], mv] = PANZOOM[k], L = r3(len(c));
@@ -89,7 +194,7 @@ const CAP_CSS = {
 const FILLERS = new Set(['hum', 'hmm', 'humm', 'hã', 'ãh', 'ahn', 'éh', 'eh', 'ah', 'uh', 'um', 'uhm', 'er', 'erm', 'euh']);
 
 let P = null, sel = new Set(), playhead = 0, playing = false, zoom = 60, undo = [], redo = [], ripple = true, snap = true, showSafe = false;
-let el = null, saveT = null, rafId = null, playStart = 0, playFrom = 0, dirty = false, leftTab = 'media', clipboard = null;
+let el = null, saveT = null, saving = null, editRev = 0, savedRev = 0, rafId = null, playStart = 0, playFrom = 0, dirty = false, leftTab = 'media', clipboard = null;
 const transcripts = new Map(), tracks = new Map();
 const media = new Map(); // clip.id → elemento <video>/<img>/<audio>
 let scopeMode = null, scopeT = null, pv = { on: false, url: null, key: null, stale: true, job: null, rev: 0, reqRev: 0 }, objTrackCache = new Map();
@@ -98,7 +203,7 @@ const ANIMS = [['fade', 'Animação: aparecer'], ['pop', 'Animação: saltar'], 
 export async function mount(root, [pid]) {
   if (!pid) return mountPicker(root);
   try { P = await api(`/api/projects/${pid}`); } catch { root.innerHTML = '<div class="page"><div class="empty-state"><h3>Projeto não encontrado</h3><p><a class="link" href="#/">Voltar aos projetos</a></p></div></div>'; return; }
-  sel = new Set(); playhead = 0; playing = false; undo = []; redo = []; media.clear(); dirty = false; pv = { on: false, url: null, key: null, stale: true, job: null, rev: 0, reqRev: 0 }; scopeMode = null;
+  sel = new Set(); playhead = 0; playing = false; undo = []; redo = []; media.clear(); dirty = false; editRev = 0; savedRev = 0; pv = { on: false, url: null, key: null, stale: true, job: null, rev: 0, reqRev: 0 }; scopeMode = null;
   el = root;
   zoom = clamp(900 / Math.max(10, duration()), 8, 200);
   document.body.classList.add('drop-local');
@@ -119,7 +224,7 @@ export async function mount(root, [pid]) {
   return async () => {
     stop(); offA(); offJ(); window.removeEventListener('resize', fitStage); window.removeEventListener('beforeunload', beforeUnload);
     document.removeEventListener('keydown', onKey); document.body.classList.remove('drop-local');
-    if (dirty) await saveNow();
+    if (dirty) await saveNow().catch(() => { });
     for (const m of media.values()) { m.pause?.(); m.remove(); } media.clear();
   };
 }
@@ -131,7 +236,7 @@ async function mountPicker(root) {
   $('#np', root).onclick = () => newProjectDialog();
 }
 
-const duration = () => Math.max(0, ...P.tracks.flatMap(t => t.clips.map(c => tEnd(t, c))));
+const duration = () => Math.max(0, ...P.tracks.filter(t => t.kind !== 'fx').flatMap(t => t.clips.map(c => tEnd(t, c)))); // os efeitos não alongam o vídeo
 const findClip = id => { for (const t of P.tracks) { const c = t.clips.find(x => x.id === id); if (c) return { t, c }; } return {}; };
 const vertical = () => P.height > P.width;
 
@@ -139,19 +244,35 @@ const vertical = () => P.height > P.width;
 function mutate(fn, { render = true } = {}) {
   undo.push(JSON.stringify(P)); if (undo.length > 150) undo.shift(); redo = [];
   fn();
-  dirty = true; scheduleSave(); pv.stale = true; pv.rev = (pv.rev || 0) + 1;
+  scheduleSave(); pv.stale = true; pv.rev = (pv.rev || 0) + 1;
   if (render) renderAll();
   queueScope();
 }
-function doUndo() { if (!undo.length) return; redo.push(JSON.stringify(P)); P = JSON.parse(undo.pop()); dirty = true; scheduleSave(); renderAll(); }
-function doRedo() { if (!redo.length) return; undo.push(JSON.stringify(P)); P = JSON.parse(redo.pop()); dirty = true; scheduleSave(); renderAll(); }
-function scheduleSave() { $('.savestate', el).textContent = 'Por guardar…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 900); }
+function doUndo() { if (!undo.length) return; redo.push(JSON.stringify(P)); P = JSON.parse(undo.pop()); scheduleSave(); renderAll(); }
+function doRedo() { if (!redo.length) return; undo.push(JSON.stringify(P)); P = JSON.parse(redo.pop()); scheduleSave(); renderAll(); }
+// Cada edição sobe `editRev`; só se mostra «Guardado» quando a versão gravada é a última edição.
+// As gravações correm uma de cada vez, e uma falha é devolvida a quem precisa do projeto gravado (exportar, pré-visualizar…).
+function scheduleSave() { editRev++; dirty = true; if (el) $('.savestate', el).textContent = 'Por guardar…'; clearTimeout(saveT); saveT = setTimeout(() => saveNow().catch(() => { }), 900); }
 async function saveNow() {
   clearTimeout(saveT); if (!P) return;
+  while (saving) await saving.catch(() => { });
+  const proj = P, rev = editRev;
   refreshFollowers();
-  try { await api(`/api/projects/${P.id}`, { method: 'PUT', body: P }); dirty = false; if (el) $('.savestate', el).textContent = 'Guardado'; }
-  catch (e) { if (el) $('.savestate', el).textContent = 'Erro ao guardar'; toast(e.message, true); }
+  saving = api(`/api/projects/${proj.id}`, { method: 'PUT', body: proj });
+  try {
+    await saving;
+    if (proj !== P && proj.id !== P?.id) return;
+    savedRev = Math.max(savedRev, rev); dirty = editRev !== savedRev;
+    if (el) $('.savestate', el).textContent = dirty ? 'Por guardar…' : 'Guardado';
+    if (dirty) { clearTimeout(saveT); saveT = setTimeout(() => saveNow().catch(() => { }), 900); }
+  } catch (e) {
+    if (el) $('.savestate', el).textContent = 'Erro ao guardar';
+    toast(`Não foi possível guardar: ${e.message}`, true);
+    const err = new Error(`O projeto não foi guardado (${e.message}). Nada foi exportado.`); err.reported = true; throw err;
+  } finally { saving = null; }
 }
+// para ações que dependem do projeto gravado: se a gravação falhar, param aqui (o erro já foi mostrado)
+async function saveOrStop() { try { await saveNow(); return true; } catch { return false; } }
 
 // ---------- layout ----------
 function layout() {
@@ -172,7 +293,7 @@ function layout() {
   </div>
   <div class="ed-main">
     <aside class="ed-left">
-      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['anim', 'Animação'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['anim', 'Animação'], ['fx', 'Efeitos'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="ed-pane" id="lpane"></div>
     </aside>
     <section class="ed-center">
@@ -231,7 +352,7 @@ function bindTop() {
   $('#moreExport', el).onclick = moreExports;
   $('#versionsBtn', el).onclick = versionsDialog;
   $('#shareBtn', el).onclick = shareDialog;
-  $('#statusSel', el).onchange = async e => { await saveNow(); const np = await api(`/api/projects/${P.id}/status`, { method: 'POST', body: { status: e.target.value } }); P.status = np.status; P.reviewLog = np.reviewLog; toast(`Estado: ${STATUS_LABEL[P.status]}`); };
+  $('#statusSel', el).onchange = async e => { if (!(await saveOrStop())) { e.target.value = P.status || 'draft'; return; } const np = await api(`/api/projects/${P.id}/status`, { method: 'POST', body: { status: e.target.value } }); P.status = np.status; P.reviewLog = np.reviewLog; toast(`Estado: ${STATUS_LABEL[P.status]}`); };
 }
 
 // ---------- painel esquerdo ----------
@@ -327,6 +448,31 @@ function renderLeft() {
       const v = clamp(Number(e.target.value) || 0.8, 0.1, 5);
       mutate(() => { for (const r of vs) if (r.c.anim) r.c.anim[e.target.id === 'anInD' ? 'inDur' : 'outDur'] = v; });
     };
+  } else if (leftTab === 'fx') {
+    const cur = (() => { const s1 = selectedClip(); return s1?.t.kind === 'fx' ? s1.c.fx : null; })();
+    const q = fxQuery.trim().toLowerCase(), thumb = fxThumb();
+    const list = EFFECTS.filter(x => (fxGroup === 'all' || (fxGroup === 'fav' ? fxFav.has(x.id) : x.group === fxGroup)) && (!q || x.label.toLowerCase().includes(q) || (FX_GROUPS.find(g => g[0] === x.group)?.[1] || '').toLowerCase().includes(q)));
+    const tile = x => `<div class="fx-tile ${cur === x.id ? 'on' : ''}" role="button" tabindex="0" draggable="true" data-fx="${x.id}" title="${esc(x.label)}"><span class="fx-prev"><span class="fx-img" style="background-image:${thumb}"></span></span><small>${esc(x.label)}</small><button class="fx-star ${fxFav.has(x.id) ? 'on' : ''}" data-star="${x.id}" title="${fxFav.has(x.id) ? 'Tirar dos favoritos' : 'Juntar aos favoritos'}" aria-label="Favorito: ${esc(x.label)}" aria-pressed="${fxFav.has(x.id)}">★</button></div>`;
+    const groups = fxGroup === 'all' && !q ? FX_GROUPS.map(([g, gl]) => [gl, list.filter(x => x.group === g)]) : [[null, list]];
+    const vs = selVideo();
+    pane.innerHTML = `<input type="search" id="fxQ" placeholder="Pesquisar efeitos" value="${esc(fxQuery)}" aria-label="Pesquisar efeitos">
+      <div class="chips" id="fxCats">${[['all', 'Todos'], ['fav', '★ Favoritos'], ...FX_GROUPS].map(([g, gl]) => `<button data-g="${g}" class="${fxGroup === g ? 'on' : ''}">${gl}</button>`).join('')}</div>
+      <p class="muted" style="margin:8px 0">${vs.length ? `Clica num efeito para o aplicar ${vs.length > 1 ? `aos ${vs.length} clips selecionados` : 'ao clip selecionado'}.` : 'Clica para aplicar do cursor até ao fim, ou arrasta para a linha de tempo. Passa o rato por cima para ver.'}</p>
+      ${groups.map(([gl, xs]) => xs.length ? `${gl ? `<h4 class="tr-h">${gl}</h4>` : ''}<div class="fx-grid">${xs.map(tile).join('')}</div>` : '').join('') || `<p class="muted">${fxGroup === 'fav' ? 'Ainda sem favoritos: carrega na estrela de um efeito.' : 'Nenhum efeito com esse nome.'}</p>`}
+      <p class="hint">O efeito fica numa pista própria, por cima do vídeo: estica ou encurta-o na linha de tempo para mudar quando começa e acaba. Afina-o no inspetor, à direita.</p>`;
+    $$('.fx-tile', pane).forEach(b => hoverLoop(b, paintFx, 0.35));
+    const qi = $('#fxQ', pane); qi.oninput = e => { fxQuery = e.target.value; const pos = qi.selectionStart; renderLeft(); const n = $('#fxQ', $('#lpane', el)); n.focus(); n.setSelectionRange(pos, pos); };
+    pane.onclick = e => {
+      const st = e.target.closest('[data-star]');
+      if (st) { e.stopPropagation(); const id = st.dataset.star; fxFav.has(id) ? fxFav.delete(id) : fxFav.add(id); localStorage.setItem('nulls.fxFav', JSON.stringify([...fxFav])); renderLeft(); return; }
+      const g = e.target.closest('[data-g]'); if (g) { fxGroup = g.dataset.g; renderLeft(); return; }
+      const b = e.target.closest('[data-fx]'); if (!b) return;
+      const s1 = selectedClip();
+      if (s1?.t.kind === 'fx') { const d = effectDef(b.dataset.fx); mutate(() => { s1.c.fx = d.id; s1.c.params = Object.fromEntries(d.params.map(p => [p.k, p.def])); }); toast(`Efeito trocado por «${d.label}»`); return; }
+      addEffect(b.dataset.fx, playhead);
+    };
+    pane.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.fx-tile')) { e.preventDefault(); e.target.click(); } };
+    pane.ondragstart = e => { const b = e.target.closest('[data-fx]'); if (b) { e.dataTransfer.setData('text/nulls-fx', b.dataset.fx); e.dataTransfer.effectAllowed = 'copy'; } };
   } else if (leftTab === 'captions') {
     const cap = P.captions || (P.captions = { enabled: false, style: 'bold', size: 64 });
     const assetsInUse = usedAssets().filter(a => a?.info?.audio);
@@ -364,7 +510,7 @@ let scriptSel = null; // {a, b} índices de palavras
 function timelineWords() {
   const out = [];
   for (const t of P.tracks) {
-    if (t.kind === 'text' || t.muted || t.role === 'music') continue;
+    if (timed(t) || t.muted || t.role === 'music') continue;
     for (const c of t.clips) {
       if (c.muted || c.freeze) continue;
       const words = transcripts.get(c.assetId)?.words; if (!words) continue;
@@ -442,7 +588,7 @@ function cutRanges(ranges) {
           if (ce <= r.s) { next.push(c); continue; }
           if (c.start >= r.e) { c.start -= d; next.push(c); continue; }
           // sobrepõe: divide
-          if (t.kind === 'text') {
+          if (timed(t)) {
             if (c.start < r.s) { const tail = Math.max(0, ce - r.e); c.dur = (r.s - c.start) + tail; next.push(c); }
             else if (ce > r.e) { c.dur = ce - r.e; c.start = r.s; next.push(c); }
             continue;
@@ -451,7 +597,7 @@ function cutRanges(ranges) {
           if (c.start < r.s) next.push({ ...structuredClone(c), out: c.in + (r.s - c.start) * sp, fadeOut: 0 });
           if (ce > r.e) next.push({ ...structuredClone(c), id: uid(), start: r.s, in: c.in + (r.e - c.start) * sp, transition: null, fadeIn: 0 });
         }
-        t.clips = next.filter(c => t.kind === 'text' ? c.dur > 0.05 : c.out - c.in > 0.02);
+        t.clips = next.filter(c => timed(t) ? c.dur > 0.05 : c.out - c.in > 0.02);
       }
       for (const m of P.markers || []) if (m.t >= r.e) m.t -= d; else if (m.t > r.s) m.t = r.s;
     }
@@ -470,7 +616,7 @@ function bindSrow(root, id, fn, fmt) {
 }
 function live(fn) { // alteração contínua (slider): um passo de histórico por gesto
   if (!live.armed) { undo.push(JSON.stringify(P)); redo = []; live.armed = true; setTimeout(() => live.armed = false, 600); }
-  fn(); dirty = true; scheduleSave(); renderStage(); renderTimeline();
+  fn(); scheduleSave(); renderStage(); renderTimeline();
 }
 
 function renderInspector() {
@@ -485,6 +631,7 @@ function renderInspector() {
   if (!s) return renderProjectInspector(box, scroll);
   const { t, c } = s;
   if (t.kind === 'text') return renderTextInspector(box, c, scroll);
+  if (t.kind === 'fx') return renderFxInspector(box, c, scroll);
   const a = assetById(c.assetId);
   const isImg = a?.kind === 'image', isAud = t.kind === 'audio';
   const tr = c.transform || {};
@@ -649,6 +796,41 @@ function renderInspector() {
 }
 function requestTrack(a) { if (!a) return; api(`/api/assets/${a.id}/track`, { method: 'POST' }).then(() => { kickJobs(); toast('A analisar rostos e zonas de interesse…'); }); }
 
+function renderFxInspector(box, c, scroll) {
+  const d = effectDef(c.fx);
+  if (!d) { box.innerHTML = `<div class="insp"><section><span class="title">Efeito desconhecido</span><div class="actions"><button class="btn sm danger" data-cmd="delete">Apagar</button></div></section></div>`; box.onclick = e => { const b = e.target.closest('[data-cmd]'); if (b) command(b.dataset.cmd); }; return; }
+  const pv = c.params || (c.params = {});
+  box.innerHTML = `<div class="insp">
+    <section><div class="row" style="justify-content:space-between"><span class="title">${esc(d.label)}</span><label class="switch" title="${c.off ? 'Ligar' : 'Desligar'} o efeito"><input type="checkbox" id="fxOn" ${c.off ? '' : 'checked'} aria-label="Efeito ligado"><span></span></label></div>
+      <span class="muted" style="font-size:12px">${esc(FX_GROUPS.find(g => g[0] === d.group)?.[1] || '')} · início ${fmtTC(c.start, P.fps)} · duração ${fmtT(c.dur, 1)}</span>
+      <div class="actions"><button class="btn sm" data-cmd="split">Dividir</button><button class="btn sm" data-cmd="dup">Duplicar</button><button class="btn sm danger" data-cmd="delete">Apagar</button></div></section>
+    <section><span class="sec">Afinação</span>
+      ${srow('Intensidade', 'fxAmt', 0, 1, 0.01, c.amount ?? 1)}
+      ${d.params.map(p => srow(esc(p.label), `fxp_${p.k}`, p.min, p.max, p.step, pv[p.k] ?? p.def)).join('')}
+      <button class="btn sm ${fxCompare ? 'on' : ''}" id="fxCmp" style="width:100%;margin-top:6px" aria-pressed="${fxCompare}">${fxCompare ? 'A ver o original — clica para voltar' : 'Comparar com o original'}</button>
+      ${d.approx ? '<span class="hint">No visor este efeito é aproximado. Usa «Fotograma exato» para ver o resultado final.</span>' : ''}</section>
+    <section><span class="sec">Tempo</span>
+      ${srow('Duração', 'fxDur', 0.2, Math.max(30, Math.ceil(duration() + 5)), 0.1, c.dur)}
+      <div class="actions"><button class="btn sm" data-x="fxFit">Ajustar ao vídeo por baixo</button><button class="btn sm" data-x="fxAll">Todo o vídeo</button></div>
+      <span class="hint">Aplica-se a tudo o que está nas pistas de vídeo durante este tempo; os textos e as legendas ficam por cima, sem efeito.</span></section>
+  </div>`;
+  box.scrollTop = scroll;
+  bindSrow(box, 'fxAmt', v => live(() => c.amount = v), v => v.toFixed(2));
+  for (const p of d.params) bindSrow(box, `fxp_${p.k}`, v => live(() => pv[p.k] = v), v => v.toFixed(2));
+  bindSrow(box, 'fxDur', v => live(() => c.dur = v));
+  $('#fxOn', box).onchange = e => mutate(() => { c.off = !e.target.checked || undefined; });
+  $('#fxCmp', box).onclick = () => { fxCompare = !fxCompare; renderInspector(); renderStage(); };
+  box.onclick = e => {
+    const cmd = e.target.closest('[data-cmd]'); if (cmd) return command(cmd.dataset.cmd);
+    const x = e.target.closest('[data-x]')?.dataset.x;
+    if (x === 'fxAll') mutate(() => { c.start = 0; c.dur = r3(Math.max(0.5, duration())); });
+    if (x === 'fxFit') { // o(s) clip(s) de vídeo que estão por baixo do meio do efeito
+      const mid = c.start + c.dur / 2, under = P.tracks.filter(t => t.kind === 'video').flatMap(t => t.clips).filter(v => v.start <= mid && end(v) > mid);
+      if (!under.length) return toast('Não há vídeo por baixo deste efeito', true);
+      mutate(() => { c.start = r3(Math.min(...under.map(v => v.start))); c.dur = r3(Math.max(...under.map(end)) - c.start); });
+    }
+  };
+}
 function renderTextInspector(box, c, scroll) {
   const s = c.style || (c.style = {});
   box.innerHTML = `<div class="insp">
@@ -719,17 +901,17 @@ function renderProjectInspector(box, scroll) {
     const md = e.target.closest('[data-mkdel]'); if (md) mutate(() => P.markers = P.markers.filter(m => m.id !== md.dataset.mkdel));
     const rs = e.target.closest('[data-res]'); if (rs) mutate(() => { const cm = P.comments.find(x => x.id === rs.dataset.res); cm.resolved = !cm.resolved; });
     if (e.target.id === 'addCm') { const v = $('#newCm', box).value.trim(); if (v) mutate(() => (P.comments ||= []).push({ id: uid(), t: playhead, text: v, author: store.me?.name || 'Dono', createdAt: Date.now(), resolved: false })); }
-    if (e.target.id === 'applyBrand') { const bid = $('#pbrand', box).value; if (!bid) return; await saveNow(); undo.push(JSON.stringify(P)); P = await api(`/api/projects/${P.id}/apply-brand`, { method: 'POST', body: { brandId: bid } }); renderAll(); toast('Marca aplicada (podes desfazer com ⌘Z)'); }
+    if (e.target.id === 'applyBrand') { const bid = $('#pbrand', box).value; if (!bid) return; if (!(await saveOrStop())) return; undo.push(JSON.stringify(P)); P = await api(`/api/projects/${P.id}/apply-brand`, { method: 'POST', body: { brandId: bid } }); renderAll(); toast('Marca aplicada (podes desfazer com ⌘Z)'); }
     const cmd = e.target.closest('[data-cmd]'); if (cmd) command(cmd.dataset.cmd);
   };
-  box.oninput = e => { if (e.target.dataset.mk) { const m = P.markers.find(x => x.id === e.target.dataset.mk); if (m) { m.label = e.target.value; dirty = true; scheduleSave(); } } };
+  box.oninput = e => { if (e.target.dataset.mk) { const m = P.markers.find(x => x.id === e.target.dataset.mk); if (m) { m.label = e.target.value; scheduleSave(); } } };
 }
 
 // ---------- linha de tempo ----------
-const TRACK_H = { video: 62, audio: 50, text: 34 };
+const TRACK_H = { video: 62, audio: 50, text: 34, fx: 34 };
 function orderedTracks() { // visual: texto em cima, vídeo (camada mais alta primeiro), áudio em baixo
-  const v = P.tracks.filter(t => t.kind === 'video').reverse(), tx = P.tracks.filter(t => t.kind === 'text'), au = P.tracks.filter(t => t.kind === 'audio');
-  return [...tx, ...v, ...au];
+  const v = P.tracks.filter(t => t.kind === 'video').reverse(), tx = P.tracks.filter(t => t.kind === 'text'), fx = P.tracks.filter(t => t.kind === 'fx'), au = P.tracks.filter(t => t.kind === 'audio');
+  return [...tx, ...fx, ...v, ...au];
 }
 function renderTimeline() {
   const inner = $('#tlInner', el); if (!inner) return;
@@ -749,7 +931,7 @@ function renderTimeline() {
   $('#heads', el).innerHTML = `<div class="ruler-pad"></div>` + ord.map(t => `<div class="thead" style="height:${TRACK_H[t.kind]}px" data-track="${t.id}">
     <span class="tn" title="${esc(t.name)}">${esc(t.name)}</span>
     ${t.kind === 'audio' ? `<button class="icon-btn ${t.role === 'music' ? 'on' : ''}" data-th="music" title="Pista de música (baixa quando há fala)">${ICON.music}</button>` : ''}
-    ${t.kind !== 'text' ? `<button class="icon-btn ${t.muted ? 'on' : ''}" data-th="mute" title="${t.muted ? 'Ligar som' : 'Silenciar pista'}">${t.muted ? ICON.mute : ICON.vol}</button>` : ''}
+    ${!timed(t) ? `<button class="icon-btn ${t.muted ? 'on' : ''}" data-th="mute" title="${t.muted ? 'Ligar som' : 'Silenciar pista'}">${t.muted ? ICON.mute : ICON.vol}</button>` : ''}
     ${t.kind !== 'audio' ? `<button class="icon-btn ${t.hidden ? 'on' : ''}" data-th="hide" title="${t.hidden ? 'Mostrar' : 'Esconder'} pista">${t.hidden ? ICON.eyeoff : ICON.eye}</button>` : ''}
     <button class="icon-btn ${t.locked ? 'on' : ''}" data-th="lock" title="${t.locked ? 'Desbloquear' : 'Bloquear'} pista">${t.locked ? ICON.lock : ICON.unlock}</button></div>`).join('');
   $('#tracks', el).innerHTML = ord.map(t => `<div class="track ${t.kind} ${t.locked ? 'locked' : ''}" data-track="${t.id}" style="height:${TRACK_H[t.kind]}px">${t.clips.map(c => clipHTML(t, c)).join('')}</div>`).join('');
@@ -761,6 +943,7 @@ function renderTimeline() {
   placePlayhead();
 }
 function clipHTML(t, c) {
+  if (t.kind === 'fx') return `<div class="clip fx ${sel.has(c.id) ? 'sel' : ''} ${c.off ? 'off' : ''}" data-clip="${c.id}" style="left:${c.start * zoom}px;width:${Math.max(4, c.dur * zoom)}px" title="${esc(fxLabel(c.fx))}${c.off ? ' (desligado)' : ''}"><div class="eh l"></div><div class="cl">✦ ${esc(fxLabel(c.fx))}</div><div class="eh r"></div></div>`;
   if (t.kind === 'text') return `<div class="clip text ${sel.has(c.id) ? 'sel' : ''}" data-clip="${c.id}" style="left:${c.start * zoom}px;width:${Math.max(4, c.dur * zoom)}px"><div class="eh l"></div><div class="cl">T · ${esc(c.text.split('\n')[0])}</div><div class="eh r"></div></div>`;
   const a = assetById(c.assetId); const sp = c.speed || 1;
   const w = Math.max(4, len(c) * zoom);
@@ -809,13 +992,15 @@ function bindTimeline() {
     e.preventDefault(); $$('.track.drop', el).forEach(x => x.classList.remove('drop'));
     const r = inner.getBoundingClientRect(); const t = Math.max(0, (e.clientX - r.left) / zoom);
     const trackId = e.target.closest('.track')?.dataset.track;
+    const fxId = e.dataTransfer.getData('text/nulls-fx');
+    if (fxId) { const tk = P.tracks.find(x => x.id === trackId); return addEffect(fxId, t, tk?.kind === 'fx' ? trackId : ''); }
     const aid = e.dataTransfer.getData('text/nulls-asset');
     if (aid) return insertAsset(aid, t, trackId);
     if (e.dataTransfer.files.length) { const list = await uploadFiles([...e.dataTransfer.files]); let tt = t; for (const a of list) { if (!a?.id) continue; insertAsset(a.id, tt, trackId); tt += a.info?.duration || 4; } }
   });
   // largar no visor também insere no cursor
   $('#stageWrap', el).addEventListener('dragover', e => e.preventDefault());
-  $('#stageWrap', el).addEventListener('drop', async e => { e.preventDefault(); const aid = e.dataTransfer.getData('text/nulls-asset'); if (aid) return insertAsset(aid, playhead); if (e.dataTransfer.files.length) { const list = await uploadFiles([...e.dataTransfer.files]); for (const a of list) if (a?.id) insertAsset(a.id, playhead); } });
+  $('#stageWrap', el).addEventListener('drop', async e => { e.preventDefault(); const fxId = e.dataTransfer.getData('text/nulls-fx'); if (fxId) return addEffect(fxId, playhead); const aid = e.dataTransfer.getData('text/nulls-asset'); if (aid) return insertAsset(aid, playhead); if (e.dataTransfer.files.length) { const list = await uploadFiles([...e.dataTransfer.files]); for (const a of list) if (a?.id) insertAsset(a.id, playhead); } });
 }
 function setZoom(z) {
   const scroll = $('#tlScroll', el); const center = (scroll.scrollLeft + scroll.clientWidth / 2) / zoom;
@@ -858,24 +1043,24 @@ function onTlDown(e) {
   const x0 = e.clientX; const before = JSON.stringify(P); let moved = false;
   const orig = new Map(); for (const sid of sel) { const f = findClip(sid); if (f.c) orig.set(sid, { start: f.c.start, in: f.c.in, out: f.c.out, dur: f.c.dur, track: f.t }); }
   const o = orig.get(id); const a = assetById(c.assetId); const sp = c.speed || 1;
-  const maxOut = a?.kind === 'image' || t.kind === 'text' ? Infinity : (a?.info?.duration || c.out);
+  const maxOut = a?.kind === 'image' || timed(t) ? Infinity : (a?.info?.duration || c.out);
   const pts = snapPoints(new Set(sel));
   const followers = edge === 'r' && ripple ? t.clips.filter(x => x !== c && x.start >= tEnd(t, { ...c, ...o }) - 0.001).map(x => [x, x.start]) : [];
   const mv = ev => {
     let dt = (ev.clientX - x0) / zoom; if (Math.abs(ev.clientX - x0) > 2) moved = true; if (!moved) return;
     if (edge === 'l') {
       let ns = snapTo(o.start + dt, pts); showSnap(ns.hit); dt = ns.v - o.start;
-      if (t.kind === 'text') { dt = clamp(dt, -o.start, o.dur - 0.2); c.start = o.start + dt; c.dur = o.dur - dt; }
+      if (timed(t)) { dt = clamp(dt, -o.start, o.dur - 0.2); c.start = o.start + dt; c.dur = o.dur - dt; }
       else { const minIn = a?.kind === 'image' ? -Infinity : 0; dt = clamp(dt, Math.max(-o.start, (minIn - o.in) / sp), (o.out - o.in) / sp - 0.1); c.start = o.start + dt; if (a?.kind === 'image') c.out = o.out - dt * sp; else c.in = o.in + dt * sp; }
     } else if (edge === 'r') {
-      const oe = t.kind === 'text' ? o.start + o.dur : o.start + (o.out - o.in) / sp;
+      const oe = timed(t) ? o.start + o.dur : o.start + (o.out - o.in) / sp;
       let ne = snapTo(oe + dt, pts); showSnap(ne.hit); dt = ne.v - oe;
-      if (t.kind === 'text') { c.dur = Math.max(0.2, o.dur + dt); dt = c.dur - o.dur; }
+      if (timed(t)) { c.dur = Math.max(0.2, o.dur + dt); dt = c.dur - o.dur; }
       else { c.out = clamp(o.out + dt * sp, o.in + 0.1, maxOut); dt = (c.out - o.out) / sp; }
       for (const [f, s0] of followers) f.start = s0 + dt;
     } else {
       // mover: o clip agarrado manda no snapping
-      const cl = t.kind === 'text' ? o.dur : (o.out - o.in) / sp;
+      const cl = timed(t) ? o.dur : (o.out - o.in) / sp;
       let ns = snapTo(o.start + dt, pts), ne = snapTo(o.start + dt + cl, pts);
       if (ns.hit != null && (ne.hit == null || Math.abs(ns.v - (o.start + dt)) <= Math.abs(ne.v - (o.start + dt + cl)))) { dt = ns.v - o.start; showSnap(ns.hit); }
       else if (ne.hit != null) { dt = ne.v - cl - o.start; showSnap(ne.hit); } else showSnap(null);
@@ -892,7 +1077,7 @@ function onTlDown(e) {
   };
   const up = () => {
     window.removeEventListener('pointermove', mv); window.removeEventListener('pointerup', up); showSnap(null);
-    if (moved) { undo.push(before); redo = []; dirty = true; scheduleSave(); renderAll(); }
+    if (moved) { undo.push(before); redo = []; scheduleSave(); renderAll(); }
   };
   window.addEventListener('pointermove', mv); window.addEventListener('pointerup', up);
 }
@@ -992,7 +1177,7 @@ function splitAt(t) {
       if (tr.locked || c.locked) continue;
       const e2 = tEnd(tr, c); if (t <= c.start + 0.02 || t >= e2 - 0.02) continue;
       const nc = structuredClone(c); nc.id = uid(); nc.start = t; nc.transition = null; nc.fadeIn = 0;
-      if (tr.kind === 'text') { nc.dur = e2 - t; c.dur = t - c.start; }
+      if (timed(tr)) { nc.dur = e2 - t; c.dur = t - c.start; }
       else { const cut = c.in + (t - c.start) * (c.speed || 1); nc.in = cut; c.out = cut; c.fadeOut = 0; if (c.keyframes) nc.keyframes = null; }
       tr.clips.push(nc); n++;
     }
@@ -1024,8 +1209,8 @@ function command(cmd, btn) {
   if (cmd === 'rippleMode') { ripple = !ripple; btn?.classList.toggle('on', ripple); toast(ripple ? 'Edição com deslocação ligada' : 'Edição com deslocação desligada'); }
   if (cmd === 'snapMode') { snap = !snap; btn?.classList.toggle('on', snap); }
   if (cmd === 'fitTl') { const sc = $('#tlScroll', el); setZoom((sc.clientWidth - 40) / Math.max(5, duration())); sc.scrollLeft = 0; }
-  if (cmd === 'addTrack') modal({ title: 'Nova pista', body: '<p class="muted" style="margin:0">Que tipo de pista?</p>', actions: [{ label: 'Texto', value: 'text' }, { label: 'Áudio', value: 'audio' }, { label: 'Vídeo / imagem', value: 'video', primary: true }] }).then(k => {
-    if (!k) return; mutate(() => { const n = { id: uid(), kind: k, name: `${{ video: 'Vídeo', audio: 'Áudio', text: 'Texto' }[k]} ${P.tracks.filter(x => x.kind === k).length + 1}`, clips: [] }; if (k === 'video') { const i = P.tracks.map(x => x.kind).lastIndexOf('video'); P.tracks.splice(i + 1, 0, n); } else if (k === 'text') P.tracks.unshift(n); else P.tracks.push(n); });
+  if (cmd === 'addTrack') modal({ title: 'Nova pista', body: '<p class="muted" style="margin:0">Que tipo de pista?</p>', actions: [{ label: 'Efeitos', value: 'fx' }, { label: 'Texto', value: 'text' }, { label: 'Áudio', value: 'audio' }, { label: 'Vídeo / imagem', value: 'video', primary: true }] }).then(k => {
+    if (!k) return; mutate(() => { const n = { id: uid(), kind: k, name: `${{ video: 'Vídeo', audio: 'Áudio', text: 'Texto', fx: 'Efeitos' }[k]} ${P.tracks.filter(x => x.kind === k).length + 1}`, clips: [] }; if (k === 'video') { const i = P.tracks.map(x => x.kind).lastIndexOf('video'); P.tracks.splice(i + 1, 0, n); } else if (k === 'text') P.tracks.unshift(n); else if (k === 'fx') { const i = P.tracks.findIndex(x => x.kind === 'text'); P.tracks.splice(i < 0 ? P.tracks.length : i, 0, n); } else P.tracks.push(n); });
   });
 }
 
@@ -1041,7 +1226,7 @@ function onKey(e) {
   else if (mod && k.toLowerCase() === 'l') { e.preventDefault(); command('lock'); }
   else if (mod && k.toLowerCase() === 'c') { if (sel.size) { clipboard = [...sel].map(id => { const f = findClip(id); return { kind: f.t.kind, trackId: f.t.id, clip: structuredClone(f.c) }; }); toast(`${clipboard.length} clip(s) copiado(s)`); } }
   else if (mod && k.toLowerCase() === 'v') { if (clipboard?.length) { const base = Math.min(...clipboard.map(x => x.clip.start)); mutate(() => { sel = new Set(); for (const x of clipboard) { const tr = P.tracks.find(t => t.id === x.trackId) || P.tracks.find(t => t.kind === x.kind); const nc = { ...structuredClone(x.clip), id: uid(), start: playhead + x.clip.start - base, group: null }; tr.clips.push(nc); sel.add(nc.id); } }); } }
-  else if (mod && k.toLowerCase() === 's') { e.preventDefault(); saveNow(); }
+  else if (mod && k.toLowerCase() === 's') { e.preventDefault(); saveNow().catch(() => { }); }
   else if (k === 's' || k === 'S') command('split');
   else if (!mod && (k === 'c' || k === 'C')) command('crop');
   else if (!mod && (k === 'i' || k === 'I')) command('addImage');
@@ -1182,6 +1367,7 @@ function renderStage(fromLoop) {
   const active = new Set();
   // camadas de vídeo: pistas por ordem (a última é a de cima)
   let z = 1; const blurBoxes = [];
+  const FXS = fxCombine(fxActiveAt(t), sw / 1280); // efeitos da pista «Efeitos» neste instante
   for (const tr of P.tracks) {
     if (tr.kind !== 'video' || tr.hidden) continue;
     // por ordem de início; o clip anterior continua por baixo durante a transição do seguinte (como na exportação)
@@ -1205,7 +1391,7 @@ function renderStage(fromLoop) {
       const D = trOf(c);
       const S = D && lt < D.dur ? trStyle(D.id, lt / D.dur, 'in') : nx && t >= ce ? trStyle(nx.both ? nx.id : '', (t - ce) / nx.dur, 'out') : null;
       const AN = animAt(c.anim, Math.min(lt, ce - c.start), ce - c.start);
-      x += AN.dx + (S?.tx || 0); y += AN.dy + (S?.ty || 0); scale *= AN.s * (S?.s ?? 1); op *= AN.o * (S?.o ?? 1);
+      x += AN.dx + (S?.tx || 0) + FXS.shift.x; y += AN.dy + (S?.ty || 0) + FXS.shift.y; scale *= AN.s * (S?.s ?? 1); op *= AN.o * (S?.o ?? 1);
       if (c.fadeIn && lt < c.fadeIn) op *= lt / c.fadeIn;
       if (c.fadeOut && ce - t < c.fadeOut) op *= Math.max(0, ce - t) / c.fadeOut;
       layer.style.opacity = op;
@@ -1215,7 +1401,7 @@ function renderStage(fromLoop) {
       applyMaskCSS(m, hasCrop(c.crop) ? null : c.mask); applyMaskCSS(layer, hasCrop(c.crop) ? c.mask : null);
       layer.style.clipPath = S?.clip || ''; if (S?.mask) layer.style.webkitMaskImage = layer.style.maskImage = S.mask;
       const fx = c.enhance ? `brightness(${1 + (c.enhance.exposure || 0) * 0.5}) contrast(${1 + (c.enhance.contrast ?? 0.25) * 0.5}) saturate(${c.enhance.saturation ?? 1}) sepia(${Math.max(0, c.enhance.warmth || 0) * 0.25})` : '';
-      m.style.filter = [fx, S?.filter].filter(Boolean).join(' ');
+      m.style.filter = [fx, S?.filter, FXS.filter].filter(Boolean).join(' ');
       // reenquadramento: posição da janela
       if (kind === 'video' && c.reframe?.mode && c.reframe.mode !== 'off' && c.fit !== 'fit') {
         const tk = tracks.get(a.id);
@@ -1242,6 +1428,7 @@ function renderStage(fromLoop) {
     }
   }
   drawBlurBoxes(st, blurBoxes, sw, sh);
+  paintFxLayers(st, FXS.layers, sw / 1280);
   // áudio
   for (const tr of P.tracks) {
     if (tr.kind !== 'audio') continue;
@@ -1348,8 +1535,8 @@ const hexA = hx => { if (!/^#[0-9a-f]{8}$/i.test(hx)) return hx; const n = parse
 
 async function exactFrame() {
   const btn = $('#exactBtn', el); btn.disabled = true; btn.textContent = 'A renderizar…';
+  if (!(await saveOrStop())) { btn.disabled = false; btn.textContent = 'Fotograma exato'; return; }
   try {
-    await saveNow();
     const r = await api(`/api/projects/${P.id}/frame`, { method: 'POST', body: { t: playhead, project: P } });
     const st = $('#stage', el); $('.exact', st)?.remove(); $('.exact-badge', st)?.remove();
     st.append(h(`<img class="exact" src="${r.url}" alt="">`), h('<span class="exact-badge">Fotograma exato · clica para fechar</span>'));
@@ -1371,7 +1558,7 @@ async function preloadTracks(force) {
 
 // ---------- exportação ----------
 async function exportDialog() {
-  await saveNow();
+  if (!(await saveOrStop())) return;
   const vert = vertical();
   const body = h(`<div style="display:grid;gap:14px">
     <div><span class="sec">Destino</span><div class="seg col" id="xdest" style="margin-top:8px">
@@ -1389,11 +1576,12 @@ async function exportDialog() {
     return { ...preset, hdr: m.querySelector('#xhdr').value || null, height: res, coverAt: Number(m.querySelector('#xcov').value) || 0, subtitles: m.querySelector('#xsrt').checked, cover: m.querySelector('#xsrt').checked };
   } }] });
   if (!r) return;
+  if (!(await saveOrStop())) return; // o servidor tira uma cópia do projeto gravado neste momento
   await api(`/api/projects/${P.id}/export`, { method: 'POST', body: { preset: r } });
   kickJobs(); $('#jobsPanel').hidden = false; toast('Exportação iniciada');
 }
 async function moreExports() {
-  await saveNow();
+  if (!(await saveOrStop())) return;
   const r = await modal({ title: 'Outras exportações', body: `<div class="preset-list xp">
     <button data-v="xml"><b>XML para Premiere Pro / DaVinci Resolve</b><small>Só a linha de tempo, a apontar para os ficheiros originais</small></button>
     <button data-v="pkg"><b>Pacote de projeto</b><small>Pasta com XML + todos os ficheiros originais (com margem para ajustar cortes) + legendas</small></button>
@@ -1413,7 +1601,7 @@ document.addEventListener('click', async e => {
   $('#modalBack').hidden = true;
 });
 async function shareDialog() {
-  await saveNow();
+  if (!(await saveOrStop())) return;
   const [shares, lan] = await Promise.all([api(`/api/projects/${P.id}/shares`), api('/api/lan').catch(() => ({}))]);
   const base = lan.running && lan.urls?.length ? lan.urls[0] : location.origin;
   const body = h(`<div style="display:grid;gap:12px">
@@ -1430,7 +1618,7 @@ async function shareDialog() {
   modal({ title: 'Partilhar para revisão', width: 560, body, actions: [{ label: 'Fechar' }] });
 }
 async function versionsDialog() {
-  await saveNow();
+  if (!(await saveOrStop())) return;
   const vs = await api(`/api/projects/${P.id}/versions`);
   const r = await modal({ title: 'Versões guardadas', width: 460, body: `<p class="muted" style="margin:0">É guardada uma versão a cada 2 minutos de edição (até 40). Restaurar substitui o estado atual, mas o atual fica também guardado como versão.</p>
     <div style="display:grid;gap:4px;max-height:50vh;overflow:auto">${vs.map(v => `<button class="btn" style="justify-content:space-between" data-ver="${v.t}"><span>${new Date(v.t).toLocaleString('pt-PT')}</span><span class="muted">Restaurar</span></button>`).join('') || '<span class="muted">Ainda sem versões.</span>'}</div>`, actions: [{ label: 'Fechar', value: null }] });
@@ -1555,7 +1743,7 @@ function drawBlurBoxes(st, list, sw, sh) {
 function syncTargets(c) {
   const a = assetById(c.assetId); if (!a?.info?.audio) return [];
   const out = [];
-  for (const t of P.tracks) if (t.kind !== 'text') for (const o of t.clips) { if (o.id === c.id || o.assetId === c.assetId) continue; if (assetById(o.assetId)?.info?.audio) out.push({ t, c: o }); }
+  for (const t of P.tracks) if (!timed(t)) for (const o of t.clips) { if (o.id === c.id || o.assetId === c.assetId) continue; if (assetById(o.assetId)?.info?.audio) out.push({ t, c: o }); }
   return out;
 }
 async function syncClip(c, refClipId) {
@@ -1697,7 +1885,7 @@ function smoothVideo() {
 }
 async function ensurePreview() {
   if (pv.job) return;
-  await saveNow();
+  if (!(await saveOrStop())) return;
   pv.reqRev = pv.rev || 0;
   try {
     const r = await api(`/api/projects/${P.id}/preview-render`, { method: 'POST', body: { project: P } });

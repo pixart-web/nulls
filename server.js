@@ -54,6 +54,7 @@ for (const k of ['users', 'workspaces', 'shares', 'sessions', 'comfyWorkflows'])
 state.settings.comfyUrl ||= 'http://127.0.0.1:8188';
 for (const [t, se] of Object.entries(state.sessions)) if (se.exp < Date.now()) delete state.sessions[t];
 for (const j of Object.values(state.jobs)) if (j.status === 'running' || j.status === 'queued') { j.status = 'failed'; j.error = 'Interrompido (app reiniciada)'; }
+{ const sd = path.join(DIRS.cache, 'snapshots'); if (fs.existsSync(sd)) for (const f of fs.readdirSync(sd)) fs.rmSync(path.join(sd, f), { force: true }); } // cópias de exportações que não chegaram a correr
 let saveT;
 const save = () => { clearTimeout(saveT); saveT = setTimeout(() => writeAtomic(STATE, JSON.stringify(state)), 250); };
 const id = () => crypto.randomBytes(6).toString('hex');
@@ -85,7 +86,7 @@ async function pump() {
         job.status = ctl.signal.aborted || e.cancelled ? 'cancelled' : 'failed';
         if (job.status === 'failed') { job.error = String(e.message || e).slice(0, 600); console.error(`[${job.type}]`, e); }
       }
-      job.finishedAt = Date.now(); job.elapsed = (job.finishedAt - job.startedAt) / 1000; save();
+      job.finishedAt = Date.now(); job.elapsed = (job.finishedAt - job.startedAt) / 1000; dropSnapshot(job); save();
       active.delete(jid);
       notifyWebhook(job);
       pump();
@@ -184,6 +185,18 @@ setTimeout(async () => {
 // ---------- projetos ----------
 const projFile = pid => path.join(DIRS.projects, `${pid}.json`);
 const loadProject = pid => JSON.parse(fs.readFileSync(projFile(pid), 'utf8'));
+// cópia do projeto no momento em que se pede a exportação: o que se edita depois de carregar em Exportar não entra
+function snapshotProject(pid) {
+  const dir = path.join(DIRS.cache, 'snapshots'); fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+  fs.copyFileSync(projFile(pid), file); return file;
+}
+function projectForJob(job) {
+  const f = job.params?.snapshot;
+  if (f && f.startsWith(path.join(DIRS.cache, 'snapshots')) && fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, 'utf8'));
+  return loadProject(job.projectId);
+}
+const dropSnapshot = job => { const f = job.params?.snapshot; if (f && f.startsWith(path.join(DIRS.cache, 'snapshots'))) fs.rmSync(f, { force: true }); };
 function newProject({ name = 'Projeto sem título', width = 1920, height = 1080, fps = 30 } = {}) {
   const p = { id: id(), name, width, height, fps, bg: '#000000', duck: true,
     tracks: [
@@ -440,7 +453,7 @@ runners.autoclip = async (job, { signal, progress }) => {
 };
 
 runners.export = async (job, { signal, progress }) => {
-  const p = loadProject(job.projectId);
+  const p = projectForJob(job);
   const preset = job.params.preset || {};
   if (preset.hdr !== undefined) p.hdr = HDR_TAGS[preset.hdr] ? preset.hdr : null;
   if (p.hdr && preset.codec !== 'prores') preset.codec = 'hevc';
@@ -481,7 +494,7 @@ runners.join = async (job, { signal, progress }) => {
   return { ...r, savedTo: job.savedTo };
 };
 runners.package = async (job, { progress }) => {
-  const p = loadProject(job.projectId);
+  const p = projectForJob(job);
   const dir = path.join(DIRS.outputs, `${job.id}-pacote`); const media = path.join(dir, 'media'); fs.mkdirSync(media, { recursive: true });
   const ids = [...new Set(p.tracks.flatMap(t => t.clips.map(c => c.assetId)).filter(Boolean))];
   ids.forEach((aid, i) => { const a = getAsset(aid); if (a && fs.existsSync(a.path)) fs.copyFileSync(a.path, path.join(media, path.basename(a.path))); progress((i + 1) / (ids.length + 1)); });
@@ -794,9 +807,9 @@ route('POST', '/api/projects/:id/frame', async (req, { id: pid }) => {
   for (const f of fs.readdirSync(DIRS.previews).filter(f => f.startsWith(`frame-${pid}-`)).sort().slice(0, -3)) fs.rmSync(path.join(DIRS.previews, f), { force: true });
   return { url: `/files/previews/${path.basename(out)}` };
 });
-route('POST', '/api/projects/:id/export', async (req, { id: pid }) => { const b = await readJson(req); const p = loadProject(pid); return addJob('export', `Exportar · ${p.name}`, { projectId: pid, projectName: p.name }, { preset: b.preset || {} }); });
+route('POST', '/api/projects/:id/export', async (req, { id: pid }) => { const b = await readJson(req); if (!fs.existsSync(projFile(pid))) return [404, { error: 'Projeto não encontrado' }]; const p = loadProject(pid); return addJob('export', `Exportar · ${p.name}`, { projectId: pid, projectName: p.name }, { preset: b.preset || {}, snapshot: snapshotProject(pid) }); });
 route('POST', '/api/projects/export-batch', async req => { const b = await readJson(req); return b.projectIds.map(pid => addJob('export', `Exportar · ${state.projects[pid]?.name}`, { projectId: pid, projectName: state.projects[pid]?.name }, { preset: b.preset || {} })); });
-route('POST', '/api/projects/:id/package', (_, { id: pid }) => addJob('package', `Pacote Premiere/Resolve · ${state.projects[pid]?.name}`, { projectId: pid }));
+route('POST', '/api/projects/:id/package', (_, { id: pid }) => fs.existsSync(projFile(pid)) ? addJob('package', `Pacote Premiere/Resolve · ${state.projects[pid]?.name}`, { projectId: pid }, { snapshot: snapshotProject(pid) }) : [404, { error: 'Projeto não encontrado' }]);
 route('GET', '/api/projects/:id/xml', (_, { id: pid }, req, res) => { const p = loadProject(pid); res.writeHead(200, { 'content-type': 'application/xml', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(p.name + '.xml')}` }); res.end(toXmeml(p, getAsset)); });
 route('GET', '/api/projects/:id/subtitles.:fmt', (_, { id: pid, fmt }, req, res) => { const p = loadProject(pid); const cues = subtitleCues(timelineWords(p, getAsset)); res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(p.name + '.' + fmt)}` }); res.end(fmt === 'vtt' ? toVTT(cues) : toSRT(cues)); });
 route('POST', '/api/projects/from-recording', async req => {
@@ -895,7 +908,7 @@ route('POST', '/api/jobs/:id/reveal', (req, { id: jid }) => {
 // --- tarefas
 route('GET', '/api/jobs', () => Object.values(state.jobs).sort((a, b) => b.createdAt - a.createdAt).slice(0, 200));
 route('GET', '/api/jobs/:id', (_, { id: jid }) => state.jobs[jid] || [404, { error: 'não encontrado' }]);
-route('POST', '/api/jobs/:id/cancel', (_, { id: jid }) => { const j = state.jobs[jid]; if (active.has(jid)) active.get(jid).abort(); else if (j?.status === 'queued') { j.status = 'cancelled'; save(); } return { ok: true }; });
+route('POST', '/api/jobs/:id/cancel', (_, { id: jid }) => { const j = state.jobs[jid]; if (active.has(jid)) active.get(jid).abort(); else if (j?.status === 'queued') { j.status = 'cancelled'; dropSnapshot(j); save(); } return { ok: true }; });
 route('DELETE', '/api/jobs/:id', (_, { id: jid }) => {
   const j = state.jobs[jid]; if (!j) return [404, { error: 'não encontrado' }];
   if (j.status === 'running') return [409, { error: 'Cancela primeiro' }];

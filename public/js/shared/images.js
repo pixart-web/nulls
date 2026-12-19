@@ -5,8 +5,8 @@ import { randomTransition } from './transitions.js';
 const EPS = 0.001;
 const r3 = v => Math.round(v * 1000) / 1000;
 const len = c => (c.out - c.in) / (c.speed || 1);
-const clipEnd = (t, c) => t.kind === 'text' ? c.start + c.dur : c.start + len(c);
-const projectEnd = P => Math.max(0, ...P.tracks.flatMap(t => t.clips.map(c => clipEnd(t, c))));
+const clipEnd = (t, c) => t.kind === 'text' || t.kind === 'fx' ? c.start + c.dur : c.start + len(c);
+const projectEnd = P => Math.max(0, ...P.tracks.filter(t => t.kind !== 'fx').flatMap(t => t.clips.map(c => clipEnd(t, c))));
 
 export const CORNERS = { tl: [-1, -1], tr: [1, -1], bl: [-1, 1], br: [1, 1] };
 export const LOGO_SCALE = 0.18;

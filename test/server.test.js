@@ -63,6 +63,27 @@ test('pré-visualização renderizada', async () => {
   const r2 = await api(`/api/projects/${pid}/preview-render`, { method: 'POST' }); assert.equal(r2.ready, true);
 });
 
+test('exportar usa o projeto do momento do clique, não edições posteriores', async () => {
+  const p = await api('/api/projects', { method: 'POST', body: { name: 'Cópia na exportação', width: 320, height: 180, fps: 25 } });
+  const vt = p.tracks.find(t => t.kind === 'video');
+  vt.clips = [{ id: 'c1', assetId: A.id, start: 0, in: 0, out: 2 }];
+  await api(`/api/projects/${p.id}`, { method: 'PUT', body: p });
+  // uma exportação longa à frente, para esta ficar na fila enquanto se continua a editar
+  const blocker = await api(`/api/projects/${p.id}/export`, { method: 'POST', body: { preset: { codec: 'h264', cover: false, subtitles: false } } });
+  const job = await api(`/api/projects/${p.id}/export`, { method: 'POST', body: { preset: { codec: 'h264', cover: false, subtitles: false } } });
+  assert.equal(job.status, 'queued');
+  assert.ok(job.params.snapshot && fs.existsSync(job.params.snapshot), 'cópia do projeto criada');
+  vt.clips[0].out = 6; // editado depois de carregar em Exportar
+  await api(`/api/projects/${p.id}`, { method: 'PUT', body: p });
+  await waitJob(blocker.id);
+  const j = await waitJob(job.id); assert.equal(j.status, 'done', j.error);
+  const out = path.join(DATA, 'outputs', j.output);
+  const d = Number(spawnSync(BIN.ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', out], { encoding: 'utf8' }).stdout);
+  assert.ok(Math.abs(d - 2) < 0.2, `duração ${d}`);
+  assert.equal(fs.existsSync(job.params.snapshot), false, 'cópia apagada no fim');
+  assert.equal((await api(`/api/projects/${p.id}`)).tracks.find(t => t.kind === 'video').clips[0].out, 6, 'a edição ficou gravada');
+});
+
 // Conversor: MP4 → MP3 e outros formatos, pasta de destino e ficheiros que não servem
 const streams = f => JSON.parse(spawnSync(BIN.ffprobe, ['-v', 'error', '-show_streams', '-of', 'json', f], { encoding: 'utf8' }).stdout).streams.map(s => s.codec_name);
 test('converter MP4 para MP3 e guardar na pasta escolhida com o nome original', async () => {

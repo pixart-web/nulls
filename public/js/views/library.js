@@ -136,7 +136,7 @@ async function openDrawer(aid, keep) {
       </dl>
       <label class="field"><span>Etiquetas (separadas por vírgulas)</span><input type="text" data-tags value="${esc((a.tags || []).join(', '))}"></label>
       <div class="row wrap">
-        ${a.kind === 'video' ? `<button class="btn sm" data-go="#/autoclip/${aid}">Encontrar momentos (IA)</button><button class="btn sm" data-go="#/enhance/${aid}">Melhorar imagem</button>` : ''}
+        ${a.kind === 'video' ? `<button class="btn sm" data-go="#/autoclip/${aid}">Encontrar momentos (IA)</button><button class="btn sm" data-go="#/enhance/${aid}">Melhorar imagem</button><button class="btn sm" data-go="#/analysis/${aid}">Analisar plano a plano</button>` : ''}
         ${['video', 'image', 'audio'].includes(a.kind) ? `<button class="btn sm" data-newp>Novo projeto</button><button class="btn sm" data-go="#/convert/${aid}">Converter</button>` : ''}
         ${a.kind === 'image' || a.kind === 'video' ? `<button class="btn sm" data-bg>Remover fundo${a.kind === 'video' ? ' (fotograma)' : ''}</button>` : ''}
       </div>

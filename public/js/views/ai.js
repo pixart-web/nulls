@@ -1,9 +1,24 @@
 // Criar com IA: vídeo a partir de texto, geração de imagem, pesquisa semântica de B-roll (tudo local)
-import { $, api, esc, fmtT, toast, store, kickJobs, on, loadAssets, waitJob } from '../core.js';
+import { $, $$, api, esc, fmtT, toast, store, kickJobs, on, loadAssets, loadBrands, waitJob } from '../core.js';
+import { SCENE_STYLES } from '../shared/scenes.js';
 
 export async function mount(el) {
   el.innerHTML = `<div class="page"><div class="page-head"><div><h1>Criar com IA</h1><p>Tudo corre neste Mac, com modelos locais. Nada é enviado para a internet.</p></div><div class="row wrap" id="st"><span class="spin small"></span></div></div>
     <div style="display:grid;gap:16px">
+      <div class="panel-box" id="moBox"><h2 class="sec">Motion design e vídeos de lançamento</h2>
+        <p class="muted" style="margin:0">Um vídeo feito de cenas animadas (títulos, cartões, números, listas, o ecrã do produto, chamada final), como os de lançamento de uma app. Parte de um tema, de um site (a app abre-o, captura o ecrã e lê o texto) ou da pasta de um projeto (README, package.json e capturas). Cada cena fica no projeto como um clip, e podes refazê-la no editor, em «Cenas».</p>
+        <div class="seg" id="moSrc" style="max-width:540px"><button class="on" data-s="prompt">Tema</button><button data-s="url">Site</button><button data-s="folder">Pasta de um projeto</button></div>
+        <label class="field" data-src="prompt"><span>Sobre o quê?</span><textarea id="moP" rows="2" placeholder="ex.: lançamento da nova app de reservas · 3 razões para escolher a nossa padaria"></textarea></label>
+        <label class="field" data-src="url" hidden><span>Endereço do site</span><input type="url" id="moU" placeholder="https://…"></label>
+        <div class="field" data-src="folder" hidden><span>Pasta do projeto</span><div class="row"><input type="text" id="moF" placeholder="/Users/…/o-meu-projeto" style="flex:1">${window.nulls?.pickFolder ? '<button class="btn" id="moFp">Escolher…</button>' : ''}</div></div>
+        <label class="field" data-src="url folder" hidden><span>Indicações (opcional)</span><input type="text" id="moI" placeholder="ex.: tom divertido, foca na privacidade"></label>
+        <div class="grid3"><label class="field"><span>Duração</span><select id="moD"><option value="15">15 s</option><option value="30" selected>30 s</option><option value="45">45 s</option><option value="60">1 min</option></select></label>
+        <label class="field"><span>Formato</span><select id="moA"><option>16:9</option><option>9:16</option><option>1:1</option><option>4:5</option></select></label>
+        <label class="field"><span>Estilo</span><select id="moS"><option value="">A IA escolhe</option>${Object.entries(SCENE_STYLES).map(([k, x]) => `<option value="${k}">${esc(x.label)}</option>`).join('')}</select></label></div>
+        <div class="grid3"><label class="field"><span>Narração</span><select id="moV"><option value="">Sem narração</option></select></label>
+        <label class="field"><span>Música (opcional)</span><select id="moM"><option value="">Sem música</option>${store.assets.filter(a => a.kind === 'audio').map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
+        <label class="field"><span>Marca</span><select id="moB"><option value="">Nenhuma</option></select></label></div>
+        <div class="row"><button class="btn primary" id="moGo">Criar vídeo</button><span class="muted" id="moState"></span></div></div>
       <div class="panel-box"><h2 class="sec">Vídeo a partir de um texto</h2>
         <p class="muted" style="margin:0">A IA escreve o guião em cenas, grava a narração, escolhe para cada cena o melhor vídeo ou imagem da tua biblioteca (ou gera uma imagem, se houver gerador), anima, legenda e monta um projeto editável.</p>
         <label class="field"><span>Sobre o quê?</span><textarea id="sp" rows="2" placeholder="ex.: 5 dicas para gravar vídeos com o telemóvel · apresentação da nossa loja de fardas · resumo do evento de ontem"></textarea></label>
@@ -79,6 +94,30 @@ export async function mount(el) {
   const pt = voices.find(v => v.lang === 'pt_PT');
   $('#sv', el).innerHTML = voices.map(v => `<option value="${esc(v.name)}" ${v === pt ? 'selected' : ''}>${esc(v.name)} — ${esc(v.lang)}</option>`).join('');
   $('#sgo', el).disabled = !st.llm;
+  // motion design
+  let moSrc = 'prompt';
+  $('#moV', el).innerHTML = '<option value="">Sem narração</option>' + voices.map(v => `<option value="${esc(v.name)}" ${v === pt ? 'selected' : ''}>${esc(v.name)} — ${esc(v.lang)}</option>`).join('');
+  loadBrands().then(bs => { $('#moB', el).innerHTML = '<option value="">Nenhuma</option>' + bs.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join(''); }).catch(() => { });
+  $('#moSrc', el).onclick = e => { const b = e.target.closest('[data-s]'); if (!b) return; moSrc = b.dataset.s; $$('#moSrc button', el).forEach(x => x.classList.toggle('on', x === b)); $$('#moBox [data-src]', el).forEach(x => { x.hidden = !x.dataset.src.split(' ').includes(moSrc); }); };
+  if ($('#moFp', el)) $('#moFp', el).onclick = async () => { const d = await window.nulls.pickFolder(); if (d) $('#moF', el).value = d; };
+  api('/api/scenes').then(c => { if (!c.available) { $('#moGo', el).disabled = true; $('#moState', el).textContent = 'Precisa da app Nulls (as cenas são desenhadas pelo Chromium da app).'; } }).catch(() => { });
+  $('#moGo', el).onclick = async () => {
+    const body = { seconds: Number($('#moD', el).value), aspect: $('#moA', el).value, style: $('#moS', el).value || undefined, voice: $('#moV', el).value || undefined, musicId: $('#moM', el).value || undefined, brandId: $('#moB', el).value || undefined };
+    if (moSrc === 'prompt') { body.prompt = $('#moP', el).value.trim(); if (!body.prompt) return toast('Escreve o tema do vídeo.', true); }
+    else {
+      body.prompt = $('#moI', el).value.trim();
+      if (moSrc === 'url') { body.url = $('#moU', el).value.trim(); if (!/^https?:\/\//i.test(body.url)) return toast('Escreve o endereço completo, com https://', true); }
+      else { body.folder = $('#moF', el).value.trim(); if (!body.folder) return toast('Escolhe a pasta do projeto.', true); }
+    }
+    let j; try { j = await api('/api/ai/motion', { method: 'POST', body }); } catch (e) { return toast(e.message, true); }
+    kickJobs(); $('#moGo', el).disabled = true;
+    $('#moState', el).innerHTML = `<span class="spin small"></span> ${moSrc === 'url' ? 'a abrir o site, ' : moSrc === 'folder' ? 'a ler o projeto, ' : ''}a escrever o guião e a desenhar as cenas…`;
+    try {
+      const done = await waitJob(j.id); await loadAssets();
+      toast(`Projeto criado com ${done.result.scenes} cenas${done.result.engine === 'regras' ? ' (guião por regras: não há modelo de linguagem local)' : ''}`);
+      location.hash = `#/editor/${done.result.projectId}`;
+    } catch (e) { toast(e.message, true); $('#moGo', el).disabled = false; $('#moState', el).textContent = ''; }
+  };
   $('#sgo', el).onclick = async () => {
     const prompt = $('#sp', el).value.trim(); if (!prompt) return toast('Escreve o tema do vídeo.', true);
     const svp = $('#svp', el).value;

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BIN } from './lib/bin.js';
 import { probe, analyze, buildVideoFilter, buildAudioFilter, encodeArgs, outputSize, CODECS, run } from './lib/pipeline.js';
 import { ffmpeg, thumbnail, filmstrip, waveform, kindOf } from './lib/ff.js';
@@ -26,6 +26,13 @@ import { createBackup, listBackups, restoreBackup, dailyBackup, loadState, write
 import { SFX, ensureSfx } from './lib/sfx.js';
 import { hasVoiceModel } from './lib/pipeline.js';
 import { HDR_TAGS } from './lib/hdr.js';
+import { SCENES, SCENE_STYLES, SCENE_GROUPS, buildSceneHtml, wrapCustomHtml, sceneDef } from './public/js/shared/scenes.js';
+import { renderScene, canRenderScenes, captureUrl } from './lib/scene-render.js';
+import { factsFromHtml, factsFromFolder, planStoryboard, validateStoryboard } from './lib/motion.js';
+
+import { analyzeVideo, toVideoMd, recreateTracks } from './lib/analyze.js';
+import { planAutoEdit, applyCuts, projectWords, GRADES } from './public/js/shared/autoedit.js';
+import { newFxClip } from './public/js/shared/effects.js';
 import { OWNER, ROLES, hashPassword, checkPassword, token, publicUser, parseCookies, workspaceRole, projectRole, atLeast, routeNeed } from './lib/team.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -226,6 +233,12 @@ function saveProject(p, snapshot = false) {
 // ---------- runners ----------
 runners.proxy = async (job, { signal, progress }) => {
   const a = getAsset(job.assetId);
+  // com transparência (cenas, ProRes 4444): VP9 com alfa em WebM, que o visor sabe mostrar por cima do vídeo
+  if (/^(yuva|rgba|bgra|argb|abgr|gbrap|ya)/.test(a.info.pixFmt || '')) {
+    const outA = path.join(cacheDir(a.id), 'proxy.webm');
+    await ffmpeg(['-i', a.path, '-map', '0:v:0', '-vf', 'scale=-2:min(720\\,ih),format=yuva420p', '-c:v', 'libvpx-vp9', '-b:v', '3M', '-deadline', 'realtime', '-cpu-used', '8', '-row-mt', '1', '-auto-alt-ref', '0', outA], { duration: a.info.duration, onProgress: progress, signal });
+    a.proxy = outA; save(); return { ok: true, alpha: true };
+  }
   const out = path.join(cacheDir(a.id), 'proxy.mp4');
   await ffmpeg(['-i', a.path, '-map', '0:v:0', '-map', '0:a:0?', '-vf', 'scale=-2:min(720\\,ih),format=yuv420p', '-c:v', 'h264_videotoolbox', '-b:v', '5M', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out], { duration: a.info.duration, onProgress: progress, signal });
   a.proxy = out; save(); return { ok: true };
@@ -321,6 +334,35 @@ async function searchBroll(q, { kinds = ['video', 'image'], exclude = new Set(),
   const [qv] = await embed([q]);
   return list.filter(a => !exclude.has(a.id)).map(a => ({ a, score: cosine(qv, a.emb) })).sort((x, y) => y.score - x.score).slice(0, k);
 }
+// cena animada em HTML (modelo da biblioteca ou HTML próprio) → vídeo na biblioteca
+function sceneHtml(b) {
+  const W = Math.round((b.width || 1920) / 2) * 2, H = Math.round((b.height || 1080) / 2) * 2;
+  const brand = b.brandId && state.brands[b.brandId];
+  if (b.html) return { html: wrapCustomHtml(b.html, { W, H, transparent: !!b.transparent }), W, H, alpha: !!b.transparent, dur: Number(b.duration) || 5, name: b.name || 'Cena HTML' };
+  const def = sceneDef(b.template); if (!def) throw new Error('Modelo de cena desconhecido');
+  const alpha = b.transparent ?? !!def.alpha;
+  const imageUrl = aid => { const a = getAsset(aid); return a ? pathToFileURL(a.path).href : ''; };
+  return { html: buildSceneHtml(def.id, b.values || {}, b.style || 'noite', { W, H, transparent: alpha, brand, imageUrl }), W, H, alpha, dur: Number(b.duration) || def.dur, name: b.name || def.label };
+}
+runners.scene = async (job, { signal, progress }) => {
+  const sc = sceneHtml(job.params);
+  const out = path.join(DIRS.media, `scene-${job.id}.${sc.alpha ? 'mov' : 'mp4'}`);
+  await renderScene({ html: sc.html, out, W: sc.W, H: sc.H, fps: Number(job.params.fps) || 30, dur: sc.dur, alpha: sc.alpha, tmpDir: DIRS.tmp }, { signal, onProgress: p => progress(p * 0.95) });
+  const a = await importFile(out, { name: `${sc.name}.${sc.alpha ? 'mov' : 'mp4'}`, source: 'scene' });
+  if (a.status === 'error') throw new Error(a.error || 'Não consegui importar a cena');
+  getAsset(a.id).scene = { template: job.params.template || null, style: job.params.style || null, values: job.params.values || null, custom: !!job.params.html }; save();
+  return { assetId: a.id, duration: sc.dur, alpha: sc.alpha };
+};
+// análise plano a plano de um vídeo de referência (guardada no ficheiro da biblioteca)
+runners.analyze = async (job, { signal, progress }) => {
+  const a = getAsset(job.assetId); if (!a) throw new Error('Ficheiro não encontrado');
+  for (const f of fs.readdirSync(DIRS.previews)) if (f.startsWith(`an-${a.id}-`)) fs.rmSync(path.join(DIRS.previews, f), { force: true });
+  const an = await analyzeVideo(a.path, { info: a.info, transcript: a.transcript, thumbsDir: DIRS.previews, thumbPrefix: `an-${a.id}-${job.id.slice(0, 6)}`, signal, onProgress: progress });
+  writeAtomic(path.join(cacheDir(a.id), 'analysis.json'), JSON.stringify(an));
+  a.analysis = { at: an.createdAt, shots: an.summary.shots, pace: an.summary.pace }; save();
+  return { shots: an.summary.shots, pace: an.summary.pace };
+};
+const loadAnalysis = aid => { try { return JSON.parse(fs.readFileSync(path.join(cacheDir(aid), 'analysis.json'), 'utf8')); } catch { return null; } };
 runners.describe = async (job, { progress }) => {
   const list = Object.values(state.assets).filter(a => ['video', 'image'].includes(a.kind) && a.status === 'ready' && !a.system && (!a.description || job.params.force));
   let n = 0;
@@ -398,7 +440,68 @@ runners.storyvideo = async (job, { signal, progress }) => {
   return { projectId: p.id, scenes: sc.scenes.length, notes: [...new Set(notes)] };
 };
 
-
+// Motion design: de um pedido, de um site ou da pasta de um projeto → guião de cenas animadas → projeto montado
+runners.motionvideo = async (job, { signal, progress }) => {
+  const { prompt = '', url, folder, seconds = 30, aspect = '16:9', style, voice, narration = true, musicId, brandId, storyboard, useAI = true } = job.params;
+  const stop = () => { if (signal.aborted) throw Object.assign(new Error('Cancelado'), { cancelled: true }); };
+  const dims = { '9:16': [1080, 1920], '1:1': [1080, 1080], '16:9': [1920, 1080], '4:5': [1080, 1350] }[aspect] || [1920, 1080];
+  let facts = null; const notes = [];
+  // 1) factos
+  if (url) {
+    progress(0.02);
+    const shot = path.join(DIRS.media, `site-${job.id}.png`);
+    const cap = await captureUrl(url, { out: shot, W: 1440, H: 900, tmpDir: DIRS.tmp });
+    facts = factsFromHtml(cap.html, url);
+    const a = await importFile(shot, { name: `Site — ${facts.host || 'captura'}.png`, source: 'capture' });
+    facts.imageIds = [a.id];
+  } else if (folder) {
+    facts = await factsFromFolder(folder);
+    facts.imageIds = [];
+    for (const f of facts.images) { try { const a = await importFile(f, { linked: true, source: 'project' }); if (a.status !== 'error') facts.imageIds.push(a.id); } catch (e) { notes.push(e.message); } }
+    if (facts.logo) { try { facts.logoId = (await importFile(facts.logo, { linked: true, source: 'project' })).id; } catch { } }
+  }
+  stop(); progress(0.08);
+  // 2) guião (vem pronto, de um agente, ou é escrito aqui)
+  const sb = storyboard ? { ...validateStoryboard(storyboard), engine: 'pedido' } : await planStoryboard({ prompt, facts, seconds, narration: narration && !!voice, useAI });
+  if (!sb.scenes.length) throw new Error('O guião não tem cenas');
+  const styleId = style || sb.style || (brandId ? 'marca' : 'noite');
+  progress(0.15);
+  // 3) cenas, uma a uma, com a narração a mandar no tempo
+  const p = newProject({ name: sb.title || facts?.name || prompt.slice(0, 40) || 'Motion', width: dims[0], height: dims[1], fps: 30 });
+  if (brandId && state.brands[brandId]) p.brandId = brandId;
+  const v1 = p.tracks.find(t => t.kind === 'video'), voiceT = p.tracks.find(t => t.kind === 'audio' && !t.role), musicT = p.tracks.find(t => t.role === 'music');
+  let t = 0; const XF = 0.4;
+  for (const [i, sc] of sb.scenes.entries()) {
+    stop();
+    let na = null;
+    if (narration && voice && sc.narration) {
+      const aiff = path.join(DIRS.tmp, `${job.id}-${i}.aiff`), m4a = path.join(DIRS.media, `narr-${job.id}-${i}.m4a`);
+      await run('/usr/bin/say', ['-o', aiff, '-v', voice, sc.narration]);
+      await ffmpeg(['-i', aiff, '-ar', '48000', '-c:a', 'aac', '-b:a', '192k', m4a]); fs.rmSync(aiff, { force: true });
+      na = await importFile(m4a, { name: `Narração ${i + 1} — ${p.name}.m4a`, source: 'tts' });
+      if (modelPath()) { try { na.transcript = await transcribe(m4a, { lang: 'auto', tmpDir: DIRS.tmp, prompt: sc.narration }); } catch { } }
+    }
+    const dur = +Math.max(sc.seconds, na ? na.info.duration + 0.6 : 0).toFixed(2);
+    const html = sceneHtml({ template: sc.template, values: sc.values, style: styleId, width: dims[0], height: dims[1], brandId: p.brandId, transparent: false });
+    const out = path.join(DIRS.media, `scene-${job.id}-${i}.mp4`);
+    const base = 0.15 + 0.8 * i / sb.scenes.length;
+    const last = i === sb.scenes.length - 1;
+    // renderiza XF a mais: é a cauda que continua por baixo da dissolução para a cena seguinte
+    await renderScene({ html: html.html, out, W: dims[0], H: dims[1], fps: 30, dur: dur + (last ? 0 : XF), tmpDir: DIRS.tmp }, { signal, onProgress: q => progress(base + 0.8 * q / sb.scenes.length) });
+    const a = await importFile(out, { name: `${String(i + 1).padStart(2, '0')} ${sceneDef(sc.template).label} — ${p.name}.mp4`, source: 'scene' });
+    getAsset(a.id).scene = { template: sc.template, style: styleId, values: sc.values };
+    v1.clips.push({ id: id(), assetId: a.id, start: t, in: 0, out: Math.min(dur, a.info.duration), transition: i ? { type: 'dissolve', dur: XF } : null });
+    if (na) voiceT.clips.push({ id: id(), assetId: na.id, start: t + 0.25, in: 0, out: na.info.duration });
+    (p.sceneLog ||= []).push({ i, template: sc.template, narration: sc.narration, values: sc.values, assetId: a.id });
+    t += Math.min(dur, a.info.duration);
+  }
+  const music = musicId && getAsset(musicId);
+  if (music) { let mt = 0; while (mt < t - 0.1) { const len = Math.min(music.info.duration, t - mt); musicT.clips.push({ id: id(), assetId: music.id, start: mt, in: 0, out: len, volume: narration && voice ? 0.25 : 0.7, fadeOut: mt + len >= t - 0.1 ? 1.5 : 0 }); mt += len; } }
+  // o texto já está nas cenas: legendas ficam preparadas mas desligadas (liga-se em «Legendas»)
+  if (narration && voice) p.captions = { enabled: false, style: 'clean', size: 54 };
+  saveProject(p, true); save(); audit('motionvideo', `${p.name} (${sb.engine})`);
+  return { projectId: p.id, scenes: sb.scenes.length, engine: sb.engine, style: styleId, duration: +t.toFixed(2), facts: facts && { name: facts.name, tagline: facts.tagline, features: facts.features.length, images: facts.imageIds?.length || 0 }, notes };
+};
 // ---------- geração de vídeo (ComfyUI / MiniMax H3) ----------
 const DEFAULT_IMG_WF = { id: 'default-image', name: 'Imagem (incluído · qualquer checkpoint)', kind: 'image', ...analyseWorkflow(defaultImageWorkflow()) };
 const comfyWorkflow = wid => wid === 'default-image' ? DEFAULT_IMG_WF : state.comfyWorkflows[wid];
@@ -663,7 +766,7 @@ const route = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' 
 // --- sistema
 route('GET', '/api/status', () => ({
   version: VERSION, voiceModel: hasVoiceModel(), notice: startupNotice, ffmpeg: path.isAbsolute(BIN.ffmpeg) ? 'embutido' : 'sistema', whisper: !!modelPath(), whisperModel: modelPath() ? path.basename(modelPath()) : null,
-  helper: path.isAbsolute(BIN.helper), presets: presetList(), captionStyles: Object.keys(CAPTION_STYLES), dataDir: DATA,
+  helper: path.isAbsolute(BIN.helper), mcp: mcpCommand(), presets: presetList(), captionStyles: Object.keys(CAPTION_STYLES), dataDir: DATA,
 }));
 route('GET', '/api/llm', async () => ({ model: await ollamaModel(state.settings.llmModel) }));
 route('GET', '/api/llm/models', async () => { try { const r = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(1500) }); return (await r.json()).models.map(m => m.name).filter(n => !/embed|bge|nomic/.test(n)); } catch { return []; } });
@@ -755,6 +858,37 @@ route('GET', '/api/assets/:id/subtitles.:fmt', (_, { id: aid, fmt }, req, res) =
   res.writeHead(200, { 'content-type': fmt === 'vtt' ? 'text/vtt; charset=utf-8' : 'application/x-subrip; charset=utf-8', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(path.parse(a.name).name + (lang ? '.' + lang : '') + '.' + fmt)}` });
   res.end(body);
 });
+route('GET', '/api/scenes', () => ({ available: canRenderScenes(), groups: SCENE_GROUPS, styles: Object.entries(SCENE_STYLES).map(([id, st]) => ({ id, label: st.label, bg: st.bg, fg: st.fg, accent: st.accent })),
+  templates: SCENES.map(({ render, ...t }) => t) }));
+route('POST', '/api/scenes', async req => {
+  const b = await readJson(req);
+  if (!canRenderScenes()) return [400, { error: 'As cenas em HTML precisam da app Nulls.' }];
+  if (b.html && String(b.html).length > 2e6) return [400, { error: 'HTML demasiado grande' }];
+  let sc; try { sc = sceneHtml(b); } catch (e) { return [400, { error: e.message }]; }
+  return addJob('scene', `Cena · ${sc.name}`, {}, { ...b, duration: sc.dur });
+});
+route('POST', '/api/assets/:id/analyze', (_, { id: aid }) => { const a = getAsset(aid); if (!a || a.kind !== 'video') return [400, { error: 'Escolhe um vídeo' }]; return addJob('analyze', `Analisar plano a plano · ${a.name}`, { assetId: aid }); });
+route('GET', '/api/assets/:id/analysis', (_, { id: aid }) => loadAnalysis(aid) || [404, { error: 'Ainda não foi analisado' }]);
+route('GET', '/api/assets/:id/analysis/video.md', (_, { id: aid }, req, res) => {
+  const an = loadAnalysis(aid), a = getAsset(aid); if (!an) return [404, { error: 'Ainda não foi analisado' }];
+  const name = a.name.replace(/\.[^.]+$/, '');
+  res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name + '.VIDEO.md')}` }); res.end(toVideoMd(an, name));
+});
+// cria um projeto com o ritmo, o texto e o aspeto da referência, mas com os teus clips (nada da referência entra no vídeo)
+route('POST', '/api/assets/:id/analysis/recreate', async (req, { id: aid }) => {
+  const an = loadAnalysis(aid), ref = getAsset(aid); if (!an) return [404, { error: 'Analisa primeiro o vídeo' }];
+  const b = await readJson(req);
+  const sources = (b.assetIds || []).filter(x => x !== aid).map(getAsset).filter(Boolean).map(x => ({ assetId: x.id, kind: x.kind, duration: x.info?.duration || 0 }));
+  const music = b.musicId && getAsset(b.musicId);
+  let built; try { built = recreateTracks(an, sources, { uid: id, musicId: music?.id, musicDuration: music?.info?.duration, text: b.text !== false, look: b.look !== false }); } catch (e) { return [400, { error: e.message }]; }
+  const w = b.width || an.summary.width, h = b.height || an.summary.height;
+  const scale = 1080 / Math.min(w, h) > 1 ? 1080 / Math.min(w, h) : 1;
+  const P = newProject({ name: b.name || `Recriado · ${ref.name.replace(/\.[^.]+$/, '')}`, width: Math.round(w * scale / 2) * 2, height: Math.round(h * scale / 2) * 2, fps: Math.round(an.summary.fps) || 30 });
+  P.tracks = built.tracks; P.reference = { assetId: aid, shots: an.summary.shots };
+  if (an.summary.music?.beats) P.beatGrid = { bpm: an.summary.music.bpm, times: an.summary.music.beats, down: an.summary.music.beats.filter((_, k) => k % 4 === 0), fromReference: true }; // a grelha de batidas da referência ajuda a encaixar
+  saveProject(P, true); audit('recreate', P.name);
+  return { id: P.id, name: P.name, duration: built.duration };
+});
 route('GET', '/api/assets/:id/cleanup', (req, { id: aid }) => {
   const a = getAsset(aid); if (!a?.transcript) return [404, { error: 'Sem transcrição' }];
   const q = new URL(req.url, 'http://x').searchParams;
@@ -794,6 +928,23 @@ route('POST', '/api/tts', async req => { const b = await readJson(req); if (!b.t
 route('GET', '/api/projects', req => Object.values(state.projects).filter(pm => projectRole(state, req.user, pm)).sort((a, b) => b.updatedAt - a.updatedAt));
 route('POST', '/api/projects', async req => { const b = await readJson(req); if (!req.user.owner && req.user.role !== 'admin' && !atLeast(workspaceRole(state, req.user, b.workspaceId), 'editor')) return [403, { error: 'Escolhe um espaço de trabalho onde sejas editor.' }]; const p = newProject(b); if (b.workspaceId) { p.workspaceId = b.workspaceId; saveProject(p); } if (b.assetIds?.length) { const v1 = p.tracks.find(t => t.kind === 'video'), a1 = p.tracks.find(t => t.kind === 'audio' && !t.role); let t = 0; for (const aid of b.assetIds) { const a = getAsset(aid); if (!a) continue; const d = a.kind === 'image' ? 4 : a.info.duration; (a.kind === 'audio' ? a1 : v1).clips.push({ id: id(), assetId: aid, start: a.kind === 'audio' ? 0 : t, in: 0, out: d }); if (a.kind !== 'audio') t += d; } saveProject(p); } audit('new-project', p.name); return p; });
 route('GET', '/api/projects/:id', (_, { id: pid }) => fs.existsSync(projFile(pid)) ? loadProject(pid) : [404, { error: 'Projeto não encontrado' }]);
+// Montagem automática do lado do servidor (para a linha de comandos e o MCP): mesmo plano que o editor.
+// apply:false devolve só o plano; apply:true corta, guarda uma versão e devolve o resultado.
+route('POST', '/api/projects/:id/autoedit', async (req, { id: pid }) => {
+  if (!fs.existsSync(projFile(pid))) return [404, { error: 'Projeto não encontrado' }];
+  const b = await readJson(req); const P = loadProject(pid);
+  const words = projectWords(P, aid => getAsset(aid)?.transcript);
+  if (!words.length) return [400, { error: 'Nenhum clip deste projeto tem transcrição: transcreve primeiro' }];
+  const plan = planAutoEdit(words, { ...(b.options || {}), duration: projectDuration(P) });
+  if (!b.apply) return { ...plan, duration: projectDuration(P) };
+  saveProject(P, true); // versão antes da montagem, para poder voltar atrás
+  applyCuts(P, plan.ranges, { uid: id });
+  const g = GRADES[b.options?.grade];
+  if (g) { const D = projectDuration(P); let tr = P.tracks.find(t => t.kind === 'fx'); if (!tr) { tr = { id: id(), kind: 'fx', name: 'Efeitos', clips: [] }; const i = P.tracks.findIndex(t => t.kind === 'text'); P.tracks.splice(i < 0 ? P.tracks.length : i, 0, tr); } tr.clips = tr.clips.filter(c => !c.auto); tr.clips.push({ ...newFxClip(g.fx, 0, D, id()), amount: g.amount, auto: true }); }
+  if (b.options?.captions === 'quick') P.captions = { ...(P.captions || {}), enabled: true, style: 'bold', maxWords: 2 };
+  saveProject(P, true); audit('autoedit', `${P.name}: ${plan.ranges.length} cortes`);
+  return { ...plan, applied: true, duration: projectDuration(P) };
+});
 route('PUT', '/api/projects/:id', async (req, { id: pid }) => { const b = await readJson(req); b.id = pid; saveProject(b); return { ok: true, updatedAt: b.updatedAt }; });
 route('DELETE', '/api/projects/:id', (_, { id: pid }) => { fs.rmSync(projFile(pid), { force: true }); fs.rmSync(path.join(DIRS.projects, pid), { recursive: true, force: true }); const n = state.projects[pid]?.name; delete state.projects[pid]; save(); audit('delete-project', n); return { ok: true }; });
 route('POST', '/api/projects/:id/duplicate', (_, { id: pid }) => { const p = loadProject(pid); p.id = id(); p.name += ' (cópia)'; p.createdAt = Date.now(); saveProject(p, true); return p; });
@@ -1019,6 +1170,15 @@ route('POST', '/api/ai/image', async req => { const b = await readJson(req); if 
 route('POST', '/api/ai/describe', async req => { const b = await readJson(req); return addJob('describe', 'Descrever biblioteca (IA visual)', {}, b); });
 route('GET', '/api/ai/broll', async req => { const q = new URL(req.url, 'http://x').searchParams.get('q') || ''; if (!q.trim()) return []; return (await searchBroll(q, { k: 12 })).map(({ a, score }) => ({ ...pubAsset(a), score: Math.round(score * 100) / 100 })); });
 route('POST', '/api/ai/story', async req => { const b = await readJson(req); if (!String(b.prompt || '').trim()) return [400, { error: 'Escreve o tema do vídeo' }]; return addJob('storyvideo', `Vídeo a partir de texto · ${b.prompt.slice(0, 30)}`, {}, b); });
+route('POST', '/api/ai/motion', async req => {
+  const b = await readJson(req);
+  if (!String(b.prompt || '').trim() && !b.url && !b.folder && !b.storyboard) return [400, { error: 'Escreve o tema, um endereço ou escolhe uma pasta' }];
+  if (b.url && !/^https?:\/\/[^\s]+$/i.test(b.url)) return [400, { error: 'O endereço tem de começar por http:// ou https://' }];
+  if (b.folder && (!path.isAbsolute(b.folder) || (await fs.promises.stat(b.folder).catch(() => null))?.isDirectory() !== true)) return [400, { error: 'Pasta não encontrada' }];
+  if (!canRenderScenes()) return [400, { error: 'Os vídeos em motion design precisam da app Nulls.' }];
+  const what = b.url ? new URL(b.url).hostname : b.folder ? path.basename(b.folder) : String(b.prompt || 'guião').slice(0, 30);
+  return addJob('motionvideo', `Motion design · ${what}`, {}, b);
+});
 
 
 // --- geração de vídeo
@@ -1273,8 +1433,24 @@ async function syncLan() {
     await new Promise(resolve => { srv.once('error', e => { console.error('rede local:', e.message); resolve(); }); srv.listen(state.settings.lan.port, '0.0.0.0', () => { lanServer = srv; console.log(`Equipa: ${lanAddresses(state.settings.lan.port).join(', ')}`); resolve(); }); });
   }
 }
+// Comando para registar o servidor MCP num agente (na app instalada corre com o próprio Electron em modo Node)
+function mcpCommand() {
+  const script = path.join(ROOT, 'bin', 'nulls-mcp.mjs');
+  const electron = !!process.versions.electron;
+  const env = electron ? { ELECTRON_RUN_AS_NODE: '1', ...(process.env.NULLS_VENDOR ? { NULLS_VENDOR: process.env.NULLS_VENDOR } : {}) } : {};
+  const qq = v => `"${String(v).replace(/(["\\$`])/g, '\\$1')}"`;
+  const cmd = electron ? process.execPath : 'node';
+  return { command: cmd, args: [script], env,
+    claude: `claude mcp add nulls ${Object.entries(env).map(([k, v]) => `-e ${k}=${qq(v)}`).join(' ')} -- ${electron ? qq(cmd) : cmd} ${qq(script)}`.replace(/\s+/g, ' ') };
+}
+// Onde a app está a escutar (a porta muda a cada arranque): lido pela linha de comandos e pelo servidor MCP
+const SERVER_INFO = path.join(DATA, 'server.json');
+function writeServerInfo(port) {
+  try { fs.writeFileSync(SERVER_INFO, JSON.stringify({ port, pid: process.pid, version: VERSION, startedAt: Date.now() })); } catch { }
+  process.once('exit', () => { try { if (JSON.parse(fs.readFileSync(SERVER_INFO, 'utf8')).pid === process.pid) fs.rmSync(SERVER_INFO); } catch { } });
+}
 export const ready = new Promise((resolve, reject) => {
   server.once('error', reject);
-  server.listen(PORT, '127.0.0.1', () => { const port = server.address().port; console.log(`Nulls a correr em http://localhost:${port}`); syncLan(); resolve(port); });
+  server.listen(PORT, '127.0.0.1', () => { const port = server.address().port; console.log(`Nulls a correr em http://localhost:${port}`); writeServerInfo(port); syncLan(); resolve(port); });
 });
 void spawn; void clipEnd;

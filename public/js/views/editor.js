@@ -1,5 +1,5 @@
 // Editor multipista do Nulls
-import { $, $$, api, esc, fmtT, fmtTC, toast, store, loadAssets, loadProjects, loadBrands, assetById, on, modal, confirmDlg, promptDlg, h, waveSVG, getWave, uid, clamp, kickJobs, uploadFiles, KIND_LABEL } from '../core.js';
+import { $, $$, api, esc, fmtT, fmtTC, toast, store, loadAssets, loadProjects, loadBrands, assetById, on, modal, confirmDlg, promptDlg, h, waveSVG, getWave, uid, clamp, kickJobs, waitJob, uploadFiles, KIND_LABEL } from '../core.js';
 import { cameraPath } from '../shared/camera.js';
 import { newProjectDialog, STATUS_LABEL } from './home.js';
 import { rebuildProgram, addCut, autoCuts } from '../shared/multicam.js';
@@ -8,6 +8,8 @@ import { cropTool } from './crop-tool.js';
 import { placeImages, cornerTransform, LOGO_SCALE } from '../shared/images.js';
 import { TRANSITIONS, TR_GROUPS, trOf, trStyle, needsTail, randomTransition } from '../shared/transitions.js';
 import { ANIM_IN, ANIM_OUT, ANIM_LOOP, animAt, hasAnim } from '../shared/animations.js';
+import { SCENES, SCENE_GROUPS, SCENE_STYLES, sceneDef, buildSceneHtml, wrapCustomHtml } from '../shared/scenes.js';
+import { planAutoEdit, applyCuts, fillerRanges, GRADES, REASONS } from '../shared/autoedit.js';
 import { EFFECTS, FX_GROUPS, effectDef, fxLabel, fxStyle, newFxClip } from '../shared/effects.js';
 import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
@@ -191,7 +193,7 @@ const CAP_CSS = {
   karaoke: { weight: 900, color: 'rgba(255,255,255,.7)', hi: '#4CFF7A', stroke: 5, up: true },
   minimal: { weight: 500, color: '#fff', hi: '#fff', stroke: 0, up: false },
 };
-const FILLERS = new Set(['hum', 'hmm', 'humm', 'hã', 'ãh', 'ahn', 'éh', 'eh', 'ah', 'uh', 'um', 'uhm', 'er', 'erm', 'euh']);
+const FILLERS = new Set(['hum', 'hmm', 'humm', 'hã', 'ãh', 'ahn', 'éh', 'eh', 'ah', 'uh', 'uhm', 'erm', 'euh']); // só para destacar; o corte usa fillerRanges
 
 let P = null, sel = new Set(), playhead = 0, playing = false, zoom = 60, undo = [], redo = [], ripple = true, snap = true, showSafe = false;
 let el = null, saveT = null, saving = null, editRev = 0, savedRev = 0, rafId = null, playStart = 0, playFrom = 0, dirty = false, leftTab = 'media', clipboard = null;
@@ -293,7 +295,7 @@ function layout() {
   </div>
   <div class="ed-main">
     <aside class="ed-left">
-      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['anim', 'Animação'], ['fx', 'Efeitos'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['anim', 'Animação'], ['fx', 'Efeitos'], ['scenes', 'Cenas'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="ed-pane" id="lpane"></div>
     </aside>
     <section class="ed-center">
@@ -473,6 +475,8 @@ function renderLeft() {
     };
     pane.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.fx-tile')) { e.preventDefault(); e.target.click(); } };
     pane.ondragstart = e => { const b = e.target.closest('[data-fx]'); if (b) { e.dataTransfer.setData('text/nulls-fx', b.dataset.fx); e.dataTransfer.effectAllowed = 'copy'; } };
+  } else if (leftTab === 'scenes') {
+    renderScenesPane(pane);
   } else if (leftTab === 'captions') {
     const cap = P.captions || (P.captions = { enabled: false, style: 'bold', size: 64 });
     const assetsInUse = usedAssets().filter(a => a?.info?.audio);
@@ -538,7 +542,7 @@ function renderScript(pane) {
     html += `<span data-i="${i}" class="${isF ? 'filler' : ''} ${inSel ? 'sel' : ''}">${esc(w.w)}</span> `;
     prev = w.e;
   });
-  pane.innerHTML = `<div class="tr-tools"><button class="btn sm" id="scCut" ${scriptSel ? '' : 'disabled'}>Cortar seleção</button><button class="btn sm" id="scFill">Remover muletas</button><button class="btn sm" id="scSil">Remover silêncios</button><button class="btn sm" id="scRet">Tomadas repetidas</button></div>
+  pane.innerHTML = `<div class="tr-tools"><button class="btn sm primary" id="scAuto" title="Corta muletas, arranques falhados, tomadas repetidas e pausas de uma vez, e verifica cada corte">✦ Montagem automática</button><button class="btn sm" id="scCut" ${scriptSel ? '' : 'disabled'}>Cortar seleção</button><button class="btn sm" id="scFill">Remover muletas</button><button class="btn sm" id="scSil">Remover silêncios</button><button class="btn sm" id="scRet">Tomadas repetidas</button></div>
     <div class="tr-proj" id="trp">${html}</div><p class="hint">Clica para saltar; arrasta ou Shift+clique para selecionar várias palavras. Vermelho = muleta ("hum", "hã"…). Os cortes aplicam-se a todas as pistas desbloqueadas.</p>`;
   const trp = $('#trp', pane);
   let dragA = null;
@@ -548,7 +552,8 @@ function renderScript(pane) {
   trp.onclick = e => { const g = e.target.closest('[data-gap]'); if (g) { const [a, b] = g.dataset.gap.split(':').map(Number); cutRanges([{ s: a + 0.15, e: b - 0.15 }]); } };
   const paintSel = () => { for (const s of $$('[data-i]', trp)) { const i = Number(s.dataset.i); s.classList.toggle('sel', !!scriptSel && i >= Math.min(scriptSel.a, scriptSel.b) && i <= Math.max(scriptSel.a, scriptSel.b)); } };
   $('#scCut', pane).onclick = () => { if (!scriptSel) return; const a = Math.min(scriptSel.a, scriptSel.b), b = Math.max(scriptSel.a, scriptSel.b); const s = words[a].s, e2 = b + 1 < words.length ? Math.min(words[b + 1].s, words[b].e + 0.08) : words[b].e; scriptSel = null; cutRanges([{ s: Math.max(0, s - 0.02), e: e2 }]); };
-  $('#scFill', pane).onclick = () => { const r = words.filter(w => FILLERS.has(w.w.toLowerCase().replace(/[^\p{L}]/gu, ''))).map(w => ({ s: w.s - 0.02, e: w.e + 0.04 })); if (!r.length) return toast('Não encontrei muletas ("hum", "hã"…) na transcrição.'); cutRanges(r); toast(`${r.length} muleta(s) removida(s)`); };
+  $('#scFill', pane).onclick = () => { const r = fillerRanges(words); if (!r.length) return toast('Não encontrei muletas ("hum", "hã"…) na transcrição.'); cutRanges(r); toast(`${r.length} muleta(s) removida(s)`); };
+  $('#scAuto', pane).onclick = () => autoEditDialog();
   $('#scSil', pane).onclick = async () => {
     const gap = await modal({ title: 'Remover silêncios', body: `<label class="field"><span>Cortar pausas maiores que (segundos)</span><input type="number" id="sg" value="0.7" min="0.2" max="5" step="0.1"></label><p class="hint">Deixa uma pequena margem de respiração antes e depois de cada frase.</p>`, actions: [{ label: 'Cancelar', value: null }, { label: 'Remover', primary: true, onClick: m => Number(m.querySelector('#sg').value) }] });
     if (!gap) return;
@@ -573,36 +578,157 @@ function renderScript(pane) {
   renderScript.hl = hl; hl();
 }
 
-// Corta intervalos de tempo da linha de tempo inteira (todas as pistas desbloqueadas), fechando o espaço
-function cutRanges(ranges) {
-  const rs = ranges.filter(r => r.e - r.s > 0.02).sort((a, b) => b.s - a.s); // do fim para o início
-  mutate(() => {
-    for (const r of rs) {
-      const d = r.e - r.s;
-      for (const t of P.tracks) {
-        if (t.locked) continue;
-        const next = [];
-        for (const c of t.clips) {
-          if (c.locked) { next.push(c); continue; }
-          const ce = tEnd(t, c);
-          if (ce <= r.s) { next.push(c); continue; }
-          if (c.start >= r.e) { c.start -= d; next.push(c); continue; }
-          // sobrepõe: divide
-          if (timed(t)) {
-            if (c.start < r.s) { const tail = Math.max(0, ce - r.e); c.dur = (r.s - c.start) + tail; next.push(c); }
-            else if (ce > r.e) { c.dur = ce - r.e; c.start = r.s; next.push(c); }
-            continue;
-          }
-          const sp = c.speed || 1;
-          if (c.start < r.s) next.push({ ...structuredClone(c), out: c.in + (r.s - c.start) * sp, fadeOut: 0 });
-          if (ce > r.e) next.push({ ...structuredClone(c), id: uid(), start: r.s, in: c.in + (r.e - c.start) * sp, transition: null, fadeIn: 0 });
-        }
-        t.clips = next.filter(c => timed(t) ? c.dur > 0.05 : c.out - c.in > 0.02);
-      }
-      for (const m of P.markers || []) if (m.t >= r.e) m.t -= d; else if (m.t > r.s) m.t = r.s;
+// ---------- cenas animadas (HTML/CSS) ----------
+let sceneStyle = localStorage.getItem('nulls.sceneStyle') || 'noite';
+const imgData = new Map(); // miniaturas da biblioteca em data: (o iframe isolado não pode pedir à API)
+async function dataUrlOf(aid) {
+  if (!aid) return '';
+  if (imgData.has(aid)) return imgData.get(aid);
+  try { const b = await (await fetch(`/api/assets/${aid}/thumb`)).blob(); const u = await new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); }); imgData.set(aid, u); return u; } catch { return ''; }
+}
+// página para pré-visualizar num iframe isolado: mostra o fotograma «poster» e anima quando recebe «play»
+function previewDoc(html, dur, poster) {
+  const ctl = `<script>(()=>{let raf=0,t0=0;const D=${dur},P=${poster};const k=()=>window.__nulls&&__nulls.seek(P);addEventListener('load',k);
+addEventListener('message',e=>{if(e.data==='play'){t0=performance.now();cancelAnimationFrame(raf);const f=()=>{__nulls.seek(((performance.now()-t0)/1000)%(D+0.6));raf=requestAnimationFrame(f)};f()}else if(e.data==='stop'){cancelAnimationFrame(raf);k()}})})()</script>`;
+  return /<\/body>/i.test(html) ? html.replace(/<\/body>/i, ctl + '</body>') : html + ctl;
+}
+function sceneFrame(html, w, dur, poster, cls = '') {
+  const W = P.width, H = P.height, k = w / W;
+  return `<div class="sc-prev ${cls}" style="width:${w}px;height:${Math.round(H * k)}px"><iframe sandbox="allow-scripts" scrolling="no" tabindex="-1" style="width:${W}px;height:${H}px;transform:scale(${k})" srcdoc="${esc(previewDoc(html, dur, poster))}"></iframe></div>`;
+}
+function renderScenesPane(pane, force) {
+  const brand = store.brands?.find(b => b.id === P.brandId);
+  const tw = Math.floor((pane.clientWidth || 290) / 2) - 14;
+  // as miniaturas são 16 páginas: só se refazem quando muda o que elas mostram (não a cada mudança da biblioteca)
+  const key = [sceneStyle, tw, P.width, P.height, (brand?.colors || []).join()].join('|');
+  if (!force && pane.dataset.sc === key && pane.querySelector('.sc-grid')) return;
+  pane.dataset.sc = key;
+  pane.innerHTML = `<div class="sc-styles" id="scSt">${Object.entries(SCENE_STYLES).map(([k, st]) => `<button data-st="${k}" class="${k === sceneStyle ? 'on' : ''}" title="${esc(st.label)}"><i style="background:${st.bg};border-color:${st.accent}"><b style="background:${st.accent}"></b></i>${esc(st.label)}</button>`).join('')}</div>
+    <p class="hint" style="margin:6px 0 10px">Planos animados feitos em HTML e CSS, como num estúdio de motion design. Clica para afinar o texto e criar o vídeo; passa o rato por cima para ver.</p>
+    <button class="btn sm block" id="scCustom" style="margin-bottom:12px">&lt;/&gt; Cena com HTML próprio…</button>
+    ${SCENE_GROUPS.map(([g, gl]) => { const list = SCENES.filter(x => x.group === g); return list.length ? `<span class="sec">${gl}</span><div class="sc-grid">${list.map(d => `<div class="sc-tile" role="button" tabindex="0" aria-label="${esc(d.label)}" data-sc="${d.id}">${sceneFrame(buildSceneHtml(d.id, {}, sceneStyle, { W: P.width, H: P.height, brand, imageUrl: () => '' }), tw, d.dur, +(d.dur * 0.85).toFixed(2), d.alpha ? 'alpha' : '')}<small>${esc(d.label)}</small></div>`).join('')}</div>` : ''; }).join('')}`;
+  $('#scSt', pane).onclick = e => { const b = e.target.closest('[data-st]'); if (!b) return; sceneStyle = b.dataset.st; localStorage.setItem('nulls.sceneStyle', sceneStyle); renderScenesPane(pane); };
+  pane.onmouseover = e => { const t = e.target.closest('.sc-tile'); if (t && !t.contains(e.relatedTarget)) t.querySelector('iframe')?.contentWindow?.postMessage('play', '*'); };
+  pane.onmouseout = e => { const t = e.target.closest('.sc-tile'); if (t && !t.contains(e.relatedTarget)) t.querySelector('iframe')?.contentWindow?.postMessage('stop', '*'); };
+  pane.onclick = e => { const t = e.target.closest('[data-sc]'); if (t) sceneDialog(t.dataset.sc); };
+  pane.onkeydown = e => { if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('.sc-tile')) { e.preventDefault(); e.target.click(); } };
+  $('#scCustom', pane).onclick = () => customSceneDialog();
+}
+async function sceneDialog(id) {
+  const d = sceneDef(id), brand = store.brands?.find(b => b.id === P.brandId);
+  const images = store.assets.filter(a => a.kind === 'image' && a.status === 'ready');
+  const vals = Object.fromEntries(d.fields.map(f => [f.k, structuredClone(f.def)]));
+  const field = f => {
+    if (f.type === 'textarea') return `<label class="field"><span>${esc(f.label)}</span><textarea data-f="${f.k}" rows="4">${esc(f.def)}</textarea></label>`;
+    if (f.type === 'number') return `<label class="field"><span>${esc(f.label)}</span><input type="number" data-f="${f.k}" value="${esc(f.def)}"></label>`;
+    if (f.type === 'select') return `<label class="field"><span>${esc(f.label)}</span><select data-f="${f.k}">${f.options.map(([v, l]) => `<option value="${v}" ${v === f.def ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
+    if (f.type === 'image') return `<label class="field"><span>${esc(f.label)}</span><select data-f="${f.k}"><option value="">${images.length ? '(nenhuma)' : '(importa imagens para a biblioteca)'}</option>${images.map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>`;
+    if (f.type === 'images') return `<div class="field"><span>${esc(f.label)}</span><div class="an-src" data-fm="${f.k}">${images.length ? images.map(a => `<label class="check"><input type="checkbox" value="${a.id}"> ${esc(a.name)}</label>`).join('') : '<span class="muted">Importa imagens para a biblioteca.</span>'}</div></div>`;
+    return `<label class="field"><span>${esc(f.label)}</span><input type="text" data-f="${f.k}" value="${esc(f.def)}"></label>`;
+  };
+  const body = h(`<div class="sc-dlg"><div class="sc-dlg-prev" id="scP"></div><div class="sc-dlg-form">${d.fields.map(field).join('')}
+    <div class="grid2"><label class="field"><span>Estilo</span><select id="scS">${Object.entries(SCENE_STYLES).map(([k, st]) => `<option value="${k}" ${k === sceneStyle ? 'selected' : ''}>${esc(st.label)}</option>`).join('')}</select></label>
+    <label class="field"><span>Duração (s)</span><input type="number" id="scD" value="${d.dur}" min="1" max="60" step="0.5"></label></div>
+    <label class="check"><input type="checkbox" id="scA" ${d.alpha ? 'checked' : ''}> Fundo transparente (por cima do vídeo)</label></div></div>`);
+  let timer = null;
+  const read = () => { for (const i of body.querySelectorAll('[data-f]')) vals[i.dataset.f] = i.type === 'number' ? Number(i.value) : i.value; for (const box of body.querySelectorAll('[data-fm]')) vals[box.dataset.fm] = [...box.querySelectorAll('input:checked')].map(x => x.value); };
+  const paint = async () => {
+    read();
+    const ids = [...new Set(d.fields.flatMap(f => f.type === 'image' ? [vals[f.k]] : f.type === 'images' ? vals[f.k] : []).filter(Boolean))];
+    await Promise.all(ids.map(dataUrlOf));
+    const dur = Number($('#scD', body).value) || d.dur;
+    const html = buildSceneHtml(id, vals, $('#scS', body).value, { W: P.width, H: P.height, transparent: $('#scA', body).checked, brand, imageUrl: x => imgData.get(x) || '' });
+    $('#scP', body).innerHTML = sceneFrame(html, 420, dur, 0, $('#scA', body).checked ? 'alpha' : '');
+    const f = $('#scP iframe', body); f.onload = () => f.contentWindow.postMessage('play', '*');
+  };
+  body.oninput = () => { clearTimeout(timer); timer = setTimeout(paint, 350); };
+  body.onchange = body.oninput;
+  setTimeout(paint, 30);
+  const go = await modal({ title: d.label, width: 900, body, actions: [{ label: 'Cancelar', value: null }, { label: 'Criar cena', primary: true, onClick: () => { read(); return { values: { ...vals }, style: $('#scS', body).value, duration: Number($('#scD', body).value) || d.dur, transparent: $('#scA', body).checked }; } }] });
+  if (!go) return;
+  sceneStyle = go.style; localStorage.setItem('nulls.sceneStyle', sceneStyle);
+  createScene({ template: id, ...go, name: d.label });
+}
+async function customSceneDialog() {
+  const body = h(`<div class="sc-dlg"><div class="sc-dlg-prev" id="scP"></div><div class="sc-dlg-form">
+    <label class="field"><span>HTML da cena (pode ter &lt;style&gt; e &lt;script&gt;)</span><textarea id="scH" rows="12" spellcheck="false" style="font:12px ui-monospace,Menlo,monospace">${esc(`<style>
+  body { background:#0c0d0f; color:#fff; font-family:-apple-system; display:grid; place-items:center }
+  h1 { font-size:160px; animation: entra 1s cubic-bezier(.2,1.4,.3,1) both }
+  @keyframes entra { from { opacity:0; transform: scale(.5) } }
+</style>
+<h1>Olá!</h1>`)}</textarea></label>
+    <p class="hint">As animações CSS seguem o tempo da cena sozinhas. Para código próprio, ouve <code>window.addEventListener('nulls:seek', e => …e.detail.t…)</code>. Sem acesso à rede: usa imagens em data: ou ficheiros locais.</p>
+    <div class="grid2"><label class="field"><span>Duração (s)</span><input type="number" id="scD" value="4" min="0.5" max="60" step="0.5"></label><label class="check" style="align-self:end"><input type="checkbox" id="scA"> Fundo transparente</label></div></div></div>`);
+  let timer = null;
+  const paint = () => { const dur = Number($('#scD', body).value) || 4; $('#scP', body).innerHTML = sceneFrame(wrapCustomHtml($('#scH', body).value, { W: P.width, H: P.height, transparent: $('#scA', body).checked }), 420, dur, 0, $('#scA', body).checked ? 'alpha' : ''); const f = $('#scP iframe', body); f.onload = () => f.contentWindow.postMessage('play', '*'); };
+  body.oninput = () => { clearTimeout(timer); timer = setTimeout(paint, 500); };
+  setTimeout(paint, 30);
+  const go = await modal({ title: 'Cena com HTML próprio', width: 900, body, actions: [{ label: 'Cancelar', value: null }, { label: 'Criar cena', primary: true, onClick: () => ({ html: $('#scH', body).value, duration: Number($('#scD', body).value) || 4, transparent: $('#scA', body).checked }) }] });
+  if (go) createScene({ ...go, name: 'Cena HTML' });
+}
+async function createScene(b) {
+  if (!(await saveOrStop())) return;
+  const t = playhead;
+  let j; try { j = await api('/api/scenes', { method: 'POST', body: { ...b, width: P.width, height: P.height, fps: P.fps, brandId: P.brandId } }); } catch (e) { return toast(e.message, true); }
+  toast('A criar a cena… aparece na linha de tempo quando estiver pronta.');
+  try {
+    const done = await waitJob(j.id);
+    await loadAssets();
+    let over = null;
+    if (done.result.alpha) { // transparente: numa pista de vídeo por cima (as de baixo na lista ficam por cima na imagem)
+      const d = done.result.duration, vids = P.tracks.filter(x => x.kind === 'video' && !x.locked && !x.role);
+      over = vids.slice(1).find(x => !x.clips.some(c => c.start < t + d && end(c) > t));
+      if (!over) mutate(() => { over = { id: uid(), kind: 'video', name: `Vídeo ${P.tracks.filter(x => x.kind === 'video').length + 1}`, clips: [] }; P.tracks.splice(P.tracks.map(x => x.kind).lastIndexOf('video') + 1, 0, over); });
     }
+    insertAsset(done.result.assetId, t, over?.id);
+    toast(`Cena «${b.name}» adicionada`);
+  } catch (e) { toast(`A cena falhou: ${e.message}`, true); }
+}
+
+// Montagem automática: um só passo que limpa a fala (muletas, arranques falhados, tomadas repetidas, pausas),
+// verifica cada corte, e opcionalmente dá cor e legendas rápidas. Mostra o que fez e deixa desfazer com ⌘Z.
+async function autoEditDialog() {
+  const words = timelineWords();
+  if (!words.length) return toast('Transcreve primeiro os clips (separador Transcrição).', true);
+  const o = await modal({ title: 'Montagem automática', width: 460, body: `
+    <p class="hint" style="margin-top:0">Lê a transcrição e corta o que atrapalha. Cada corte é verificado para não apanhar uma palavra a meio, e leva um fade de 30 ms no som.</p>
+    <label class="check"><input type="checkbox" id="aeF" checked> Muletas («hum», «hã», «eh»)</label>
+    <label class="check"><input type="checkbox" id="aeS"> Também palavras-muleta soltas («tipo», «pronto», «basicamente»)</label>
+    <label class="check"><input type="checkbox" id="aeR" checked> Arranques falhados («eu eu», «pro- produto»)</label>
+    <label class="check"><input type="checkbox" id="aeT" checked> Tomadas repetidas (fica a última)</label>
+    <label class="check"><input type="checkbox" id="aeP" checked> Pausas maiores que <input type="number" id="aeG" value="0.7" min="0.3" max="5" step="0.1" style="width:64px;display:inline-block"> s</label>
+    <div class="grid2" style="margin-top:10px"><label class="field"><span>Cor</span><select id="aeC"><option value="none">Sem alteração</option><option value="warm">Cinema quente</option><option value="punch">Neutro com força</option><option value="cold">Frio</option></select></label>
+    <label class="field"><span>Legendas</span><select id="aeL"><option value="keep">Como estão</option><option value="quick">2 palavras, maiúsculas</option></select></label></div>`,
+    actions: [{ label: 'Cancelar', value: null }, { label: 'Ver o que vai cortar', primary: true, onClick: m => ({ fillers: $('#aeF', m).checked, softFillers: $('#aeS', m).checked, restarts: $('#aeR', m).checked, retakes: $('#aeT', m).checked, pauses: $('#aeP', m).checked, gap: Number($('#aeG', m).value) || 0.7, grade: $('#aeC', m).value, captions: $('#aeL', m).value }) }] });
+  if (!o) return;
+  const plan = planAutoEdit(words, { ...o, duration: duration() });
+  const nothing = !plan.ranges.length && o.grade === 'none' && o.captions === 'keep';
+  if (nothing) return toast('Não encontrei nada para cortar com estas opções.');
+  const rows = plan.ranges.slice(0, 60).map(r => `<tr><td>${fmtT(r.s)}</td><td>${(r.e - r.s).toFixed(1)} s</td><td>${r.reasons.map(k => REASONS[k]).join(', ')}</td><td style="color:var(--muted)">${esc((r.text || '').slice(0, 60))}</td></tr>`).join('');
+  const summary = Object.entries(plan.counts).filter(([, n]) => n).map(([k, n]) => `${n} × ${REASONS[k].toLowerCase()}`).join(' · ') || 'nenhum corte';
+  const go = await modal({ title: 'Montagem automática', width: 620, body: `
+    <p style="margin-top:0"><b>${plan.ranges.length} corte(s)</b>, −${plan.removed.toFixed(1)} s de ${duration().toFixed(1)} s · ${summary}</p>
+    <p class="hint">${plan.issues.length ? `⚠ ${plan.issues.length} corte(s) ficaram perto de uma palavra: ${esc(plan.issues[0].msg)}` : '✔ Verificação: nenhum corte apanha uma palavra a meio.'}</p>
+    ${rows ? `<div style="max-height:300px;overflow:auto"><table class="list"><thead><tr><th>Em</th><th>Dura</th><th>Motivo</th><th>Texto</th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}`,
+    actions: [{ label: 'Cancelar', value: false }, { label: 'Aplicar', primary: true, value: true }] });
+  if (!go) return;
+  mutate(() => {
+    applyCuts(P, plan.ranges, { uid });
+    const g = GRADES[o.grade];
+    if (g) {
+      for (const t of P.tracks.filter(t => t.kind === 'fx')) t.clips = t.clips.filter(c => !c.auto);
+      const D = duration(), tr = freeFxTrack(0, D), c = newFxClip(g.fx, 0, D, uid()); c.amount = g.amount; c.auto = true; tr.clips.push(c);
+    }
+    if (o.captions === 'quick') P.captions = { ...(P.captions || {}), enabled: true, style: 'bold', maxWords: 2 };
     sel.clear();
   });
+  seek(0);
+  toast(`Montagem feita: ${plan.ranges.length} corte(s), −${plan.removed.toFixed(1)} s. ⌘Z desfaz.`);
+}
+
+// Corta intervalos de tempo da linha de tempo inteira (todas as pistas desbloqueadas), fechando o espaço
+function cutRanges(ranges) {
+  mutate(() => { applyCuts(P, ranges, { uid }); sel.clear(); });
   seek(Math.min(playhead, duration()));
 }
 
@@ -877,7 +1003,7 @@ function renderProjectInspector(box, scroll) {
       ${P.duck !== false ? `<div class="seg small" id="pduckl">${[['light', 'Pouco'], ['medium', 'Médio'], ['strong', 'Muito']].map(([v, l]) => `<button data-v="${v}" class="${(P.duckLevel || 'medium') === v ? 'on' : ''}">${l}</button>`).join('')}</div>` : ''}
       <label class="field"><span>Gama dinâmica</span><select id="phdr"><option value="">SDR Rec.709 (normal)</option><option value="hlg" ${P.hdr === 'hlg' ? 'selected' : ''}>HDR HLG (TV, YouTube)</option><option value="pq" ${P.hdr === 'pq' ? 'selected' : ''}>HDR10 (PQ)</option></select></label>
       ${P.hdr ? '<span class="hint">Exporta em HEVC 10 bits Rec.2100. Clips SDR são convertidos para HDR; os gráficos ficam no branco de referência (203 nits).</span>' : usedAssets().some(x => x.info?.hdr) ? '<span class="hint">Há clips HDR neste projeto: na exportação SDR são convertidos com mapeamento de tons.</span>' : ''}
-      <span class="hint">Duração: ${fmtT(duration(), 1)} · ${P.tracks.reduce((s, t) => s + t.clips.length, 0)} clips</span></section>
+      <span class="hint">Duração: ${fmtT(duration(), 1)} · ${((n) => `${n} ${n === 1 ? "clip" : "clips"}`)(P.tracks.reduce((s, t) => s + t.clips.length, 0))}</span></section>
     <section id="wsSec" hidden><span class="sec">Equipa</span><label class="field"><span>Espaço de trabalho</span><select id="pws"></select></label><span class="hint">Quem pertence a este espaço (e às subequipas acima dele) pode ver ou editar o projeto, conforme o papel.</span></section>
     <section><span class="sec">Marca</span>
       ${brands.length ? `<div class="row"><select id="pbrand"><option value="">Escolher marca…</option>${brands.map(b => `<option value="${b.id}" ${P.brandId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select><button class="btn sm" id="applyBrand">Aplicar</button></div><span class="hint">Insere introdução, final, logótipo, música e estilo de legendas da marca.</span>` : '<span class="muted" style="font-size:12px">Cria identidades de cliente em <a class="link" href="#/brands">Marcas</a>.</span>'}</section>

@@ -17,6 +17,6 @@ jobs:
       - name: Dependências (sem Electron)
         run: npm ci --ignore-scripts
       - name: Sintaxe
-        run: for f in server.js lib/*.js public/js/*.js public/js/*/*.js desktop/main.mjs; do node --check "$f"; done
+        run: for f in server.js lib/*.js public/js/*.js public/js/*/*.js desktop/main.mjs desktop/scene-worker.mjs bin/*.mjs; do node --check "$f"; done
       - name: Testes
         run: npm test

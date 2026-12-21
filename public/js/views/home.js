@@ -55,7 +55,7 @@ export async function mount(el) {
         <div class="thumb" data-open style="aspect-ratio:${p.width > p.height ? '16/9' : '16/9'};${p.thumbAsset ? `background-image:url(/api/assets/${p.thumbAsset}/thumb)` : ''}">
           ${p.thumbAsset ? '' : '<span>Vazio</span>'}<span class="badge">${fmtT(p.duration)}</span><span class="badge l">${p.width}×${p.height}</span></div>
         <button class="menu-btn" data-menu aria-label="Opções">⋯</button>
-        <div class="body"><span class="name" title="${esc(p.name)}">${esc(p.name)}</span><span class="meta">${STATUS_PILL(p.status)}${p.openComments ? `<span class="pill">${p.openComments} coment.</span>` : ''} ${p.clipCount} clips · editado ${ago(p.updatedAt)}</span></div>
+        <div class="body"><span class="name" title="${esc(p.name)}">${esc(p.name)}</span><span class="meta">${STATUS_PILL(p.status)}${p.openComments ? `<span class="pill">${p.openComments} coment.</span>` : ''} ${p.clipCount} ${p.clipCount === 1 ? "clip" : "clips"} · editado ${ago(p.updatedAt)}</span></div>
       </div>`).join('');
     $('#newP2', el).onclick = () => newProjectDialog();
   };

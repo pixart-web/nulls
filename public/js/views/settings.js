@@ -24,6 +24,7 @@ export async function mount(el) {
         <label class="field"><span>Modelo para recorte, títulos e tradução</span><select id="llm"><option value="">Automático (o melhor disponível)</option>${models.map(m => `<option ${s.llmModel === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></label>
         <p class="hint" style="margin:0">Usa modelos do Ollama instalados neste Mac. Nenhum texto sai do computador.</p></div>
       <div class="panel-box" id="vgen"></div>
+      <div class="panel-box" id="mcp"></div>
       <div class="panel-box"><h2 class="sec">Automação</h2>
         <label class="field"><span>Webhook (chamado quando uma tarefa termina ou falha)</span><input type="url" id="hook" value="${esc(s.webhook || '')}" placeholder="https://…"></label>
         <p class="hint" style="margin:0">Recebe um POST JSON com <code>event</code> e <code>job</code>. Útil para integrar com um CMS ou automações próprias.</p>
@@ -39,7 +40,7 @@ export async function mount(el) {
   $('#hook', el).onchange = e => save({ webhook: e.target.value.trim() });
   $('#pickW', el).onclick = async () => { let p = $('#newWatch', el).value.trim(); if (!p && window.nulls?.pickFolder) p = await window.nulls.pickFolder(); if (!p) return; await save({ watch: [...(s.watch || []), p] }); mount(el); };
   $('#watch', el).onclick = async e => { const b = e.target.closest('[data-rm]'); if (!b) return; const w = [...s.watch]; w.splice(Number(b.dataset.rm), 1); await save({ watch: w }); mount(el); };
-  renderTeam($('#team', el)); renderVideoGen($('#vgen', el)); renderUpdates($('#upd', el)); renderBackups($('#bak', el));
+  renderTeam($('#team', el)); renderVideoGen($('#vgen', el)); renderMcp($('#mcp', el)); renderUpdates($('#upd', el)); renderBackups($('#bak', el));
   void store;
 }
 
@@ -80,6 +81,16 @@ async function renderTeam(box) {
       if (members) { await api(`/api/workspaces/${w.id}`, { method: 'PUT', body: { members } }); toast('Membros guardados'); re(); }
     }
   };
+}
+
+async function renderMcp(box) {
+  const { mcp } = await api('/api/status');
+  box.innerHTML = `<h2 class="sec">Agentes de IA (MCP)</h2>
+    <p class="hint" style="margin-top:0">Deixa o Claude Code, o Cursor ou o Codex usar o Nulls: importar, transcrever, fazer a montagem automática, pôr efeitos e legendas, analisar e recriar um vídeo de referência, criar cenas animadas (modelos ou HTML próprio) e vídeos de lançamento, exportar e medir o resultado. Tudo corre neste Mac.</p>
+    <span class="muted" style="font-size:12px">Para o Claude Code, corre no Terminal:</span>
+    <pre style="white-space:pre-wrap;word-break:break-all;user-select:all;font-size:11.5px;background:var(--bg2, #0003);padding:8px 10px;border-radius:8px;margin:6px 0">${esc(mcp.claude)}</pre>
+    <div class="row"><button class="btn sm" id="mcpCopy">Copiar comando</button><span class="spacer"></span><span class="muted" style="font-size:12px">Outros agentes: comando <code>${esc(mcp.command.split('/').pop())}</code> com o ficheiro <code>nulls-mcp.mjs</code>${Object.keys(mcp.env).length ? ' e as variáveis ' + Object.keys(mcp.env).map(esc).join(', ') : ''}.</span></div>`;
+  $('#mcpCopy', box).onclick = async () => { await navigator.clipboard.writeText(mcp.claude); toast('Comando copiado'); };
 }
 
 async function renderVideoGen(box) {

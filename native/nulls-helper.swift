@@ -342,6 +342,29 @@ func imageGen(_ prompt: String, _ out: String, _ styleName: String) {
     fail("imagegen: notSupported")
 }
 
+// Texto no ecrã (OCR, Apple Vision): uma imagem por linha no stdin → uma linha JSON por imagem
+// {"file":…, "lines":[{"text":…, "conf":…, "box":[x,y,w,h]}]}  (caixa normalizada, origem em cima à esquerda)
+func ocr(_ langs: [String]) {
+    while let line = readLine() {
+        let file = line.trimmingCharacters(in: .whitespaces)
+        if file.isEmpty { continue }
+        var out: [[String: Any]] = []
+        if let img = NSImage(contentsOfFile: file), let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            let req = VNRecognizeTextRequest()
+            req.recognitionLevel = .accurate
+            req.usesLanguageCorrection = true
+            if !langs.isEmpty { req.recognitionLanguages = langs }
+            try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+            for o in req.results ?? [] {
+                guard let c = o.topCandidates(1).first else { continue }
+                let b = o.boundingBox
+                out.append(["text": c.string, "conf": Double(c.confidence), "box": [b.minX, 1 - b.maxY, b.width, b.height]])
+            }
+        }
+        emit(["file": file, "lines": out])
+    }
+}
+
 let args = CommandLine.arguments
 guard args.count >= 2 else { fail("uso: nulls-helper text|track|mask …") }
 switch args[1] {
@@ -370,8 +393,10 @@ case "bounds":
 case "imagegen":
     guard args.count >= 4 else { fail("uso: nulls-helper imagegen <texto> <saida.png> [estilo]") }
     imageGen(args[2], args[3], args.count >= 5 ? args[4] : "illustration")
+case "ocr":
+    ocr(args.count >= 3 ? args[2].split(separator: ",").map(String.init) : ["pt-PT", "en-US"])
 case "version":
-    print("nulls-helper 1.4")
+    print("nulls-helper 1.5")
 default:
     fail("comando desconhecido: \(args[1])")
 }

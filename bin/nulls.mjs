@@ -20,14 +20,9 @@ const HELP = `Nulls - Video Editor · linha de comandos
   Opções: --wait espera que a tarefa termine e mostra onde ficou o ficheiro.`;
 
 const args = process.argv.slice(2); const wait = args.includes('--wait'); const a = args.filter(x => x !== '--wait');
-let BASE = process.env.NULLS_URL || 'http://127.0.0.1:4420';
-async function up() { try { await fetch(BASE + '/api/status', { signal: AbortSignal.timeout(800) }); return true; } catch { return false; } }
-if (!(await up())) {
-  process.env.PORT = '0';
-  if (!process.env.NULLS_DATA) { const app = path.join(process.env.HOME, 'Library/Application Support/Nulls - Video Editor/data'); if (fs.existsSync(app)) process.env.NULLS_DATA = app; }
-  const { ready } = await import('../server.js'); BASE = `http://127.0.0.1:${await ready}`;
-}
-const api = async (p, opts = {}) => { const r = await fetch(BASE + p, { ...opts, headers: { 'content-type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || r.status); return j; };
+import { connect, client } from './connect.mjs';
+const { base: BASE } = await connect();
+const api = client(BASE);
 const waitJob = async j => { if (!wait && !['moments'].includes(a[0])) return j; for (;;) { const s = await api('/api/jobs/' + j.id); process.stderr.write(`\r${s.label}: ${s.status} ${Math.round(s.progress * 100)}%   `); if (['done', 'failed', 'cancelled'].includes(s.status)) { process.stderr.write('\n'); return s; } await new Promise(r => setTimeout(r, 1000)); } };
 const out = x => console.log(typeof x === 'string' ? x : JSON.stringify(x, null, 2));
 try {

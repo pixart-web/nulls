@@ -9,6 +9,7 @@ const VIEWS = {
   editor: () => import('./views/editor.js'),
   autoclip: () => import('./views/autoclip.js'),
   enhance: () => import('./views/enhance.js'),
+  analysis: () => import('./views/analysis.js'),
   record: () => import('./views/record.js'),
   convert: () => import('./views/convert.js'),
   disc: () => import('./views/disc.js'),

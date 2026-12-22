@@ -5,16 +5,43 @@
 // ff(p, ctx) → lista de filtros em série, ou { lines(i, o, u) } para grafos com ramos (ctx: W, H, FPS, len)
 // css(p, I, lt) → { filter, svg, layers, shift } — I = intensidade, lt = tempo dentro do clip
 
+import { kfValue, sortKf } from './keyframes.js';
+import { particleLayers, particleGraph, discs } from './particles.js';
+
 const r3 = v => Math.round(v * 1000) / 1000;
 const mix = (a, b, I) => a + (b - a) * I;
 const px = (W, v) => Math.max(1, Math.round(v * W / 1280)); // píxeis pensados para 1280 de largura
 
 export const FX_GROUPS = [
   ['cinema', 'Cinema'], ['color', 'Cor'], ['retro', 'Retro'], ['distort', 'Distorção'],
-  ['light', 'Luz'], ['motion', 'Movimento'], ['art', 'Artístico'], ['social', 'Redes sociais'],
+  ['light', 'Luz'], ['atmos', 'Atmosfera'], ['motion', 'Movimento'], ['art', 'Artístico'], ['pro', 'Profissional'], ['social', 'Redes sociais'],
 ];
 
 const P = (k, label, def, extra = {}) => ({ k, label, def, min: 0, max: 1, step: 0.01, ...extra });
+// parâmetro de escolha (botões no inspetor): valor = índice
+const O = (k, label, options, def = 0) => ({ k, label, def, min: 0, max: options.length - 1, step: 1, options });
+const HUES = [['r', 'Vermelho', '0xd8262b'], ['y', 'Amarelo', '0xe8c21e'], ['g', 'Verde', '0x2fa84f'], ['c', 'Ciano', '0x22b8c8'], ['b', 'Azul', '0x2b5bd8'], ['m', 'Magenta', '0xc72fb0']];
+const HUE_OPTS = HUES.map(h => h[1]);
+const hueOf = v => HUES[Math.max(0, Math.min(HUES.length - 1, Math.round(v)))];
+// partículas: o mesmo desenho no visor (canvas) e na exportação (camadas que deslizam)
+const particles = (kind, grade) => ({
+  ff: (p, { W, H, FPS, len, t0, cs }) => ({ lines: (i, o, u) => {
+    const L = particleLayers(kind, p, W);
+    const pre = grade ? [`[${i}]${grade}[${u}g0]`] : [];
+    return [...pre, ...particleGraph(L, { W, H, FPS, len, t0: Math.max(0, t0 - cs), at: t0 }, grade ? `${u}g0` : i, o, u)];
+  } }),
+  css: (p, I, lt) => ({ filter: grade ? `brightness(${mix(1, 0.95, I)}) saturate(${mix(1, 0.85, I)})` : '', layers: [{ type: 'particles', kind, p, t: lt, o: I }] }),
+});
+// reflexo de lente: brilho na fonte e «fantasmas» ao longo da linha que passa pelo centro
+export function flareSpots(p) {
+  const sx = p.x, sy = p.y, cx = 0.5, cy = 0.5, dx = cx - sx, dy = cy - sy, f = 0.5 + p.force;
+  return [
+    { x: sx, y: sy, r: 0.16 * f, col: [255, 236, 200], a: 0.9 },
+    { x: sx, y: sy, r: 0.045 * f, col: [255, 255, 255], a: 1 },
+    ...[[0.45, 0.03, [255, 170, 90], 0.45], [0.8, 0.055, [120, 200, 255], 0.3], [1.15, 0.02, [255, 120, 200], 0.5], [1.45, 0.075, [160, 255, 190], 0.22], [1.8, 0.04, [255, 210, 120], 0.35]]
+      .map(([k, r, col, a]) => ({ x: sx + dx * k * 2, y: sy + dy * k * 2, r: r * f, col, a })),
+  ];
+}
 
 const DEFS = [
   // ---------- cinema ----------
@@ -124,6 +151,40 @@ const DEFS = [
     ff: (p) => { const n = Math.round(8 - 5 * p.levels), s = r3(255 / (n - 1)); const e = `'floor(val/${s}+0.5)*${s}'`; return [`lutrgb=r=${e}:g=${e}:b=${e}`]; },
     css: (p, I) => ({ svg: { type: 'poster', n: Math.round(8 - 5 * p.levels), k: I } }) },
 
+  // ---------- luz (mais) ----------
+  { id: 'flare', label: 'Reflexo de lente', group: 'light', params: [P('x', 'Posição X', 0.22), P('y', 'Posição Y', 0.2), P('force', 'Força', 0.5)],
+    ff: (p, { W, H, FPS, len, t0 }) => ({ lines: (i, o, u) => {
+      const sw = Math.min(W, 960), sh = Math.max(2, Math.round(sw * H / W / 2) * 2);
+      const g = discs(flareSpots(p).map(s => ({ x: s.x * sw, y: s.y * sh, r: s.r * sw, col: s.col, a: s.a, edge: 0 })));
+      return [`[${i}]format=gbrp[${u}v]`, `color=c=black:s=${sw}x${sh}:r=${FPS}:d=${r3(1 / FPS)},format=gbrp,${g},loop=loop=-1:size=1,trim=duration=${r3(len + 0.2)},setpts=N/${FPS}/TB,scale=${W}:${H},setpts=PTS+${r3(t0)}/TB[${u}f]`,
+        `[${u}v][${u}f]blend=all_mode=screen:shortest=1,format=yuv420p[${o}]`];
+    } }),
+    css: (p, I) => ({ layers: [{ type: 'flare', spots: flareSpots(p), o: I }] }) },
+
+  // ---------- atmosfera ----------
+  { id: 'rain', label: 'Chuva', group: 'atmos', params: [P('density', 'Quantidade', 0.5), P('speed', 'Velocidade', 0.5), P('size', 'Tamanho das gotas', 0.5)],
+    ...particles('rain', 'eq=brightness=-0.04:saturation=0.85,colortemperature=temperature=7800') },
+  { id: 'snow', label: 'Neve', group: 'atmos', params: [P('density', 'Quantidade', 0.5), P('size', 'Tamanho', 0.5), P('speed', 'Velocidade', 0.4)], ...particles('snow') },
+  { id: 'dust', label: 'Poeira dourada', group: 'atmos', params: [P('density', 'Quantidade', 0.5), P('size', 'Tamanho', 0.5), P('speed', 'Velocidade', 0.4)], ...particles('dust') },
+  { id: 'embers', label: 'Fagulhas', group: 'atmos', params: [P('density', 'Quantidade', 0.5), P('size', 'Tamanho', 0.5), P('speed', 'Velocidade', 0.5)], ...particles('embers') },
+  { id: 'bokeh', label: 'Bokeh', group: 'atmos', params: [P('density', 'Quantidade', 0.5), P('size', 'Tamanho', 0.5), P('speed', 'Velocidade', 0.4)], ...particles('bokeh') },
+
+  // ---------- artístico (mais) ----------
+  { id: 'paint', label: 'Pintura', group: 'art', approx: true, params: [P('force', 'Pinceladas', 0.5)],
+    ff: (p) => [`bilateral=sigmaS=${r3(4 + 12 * p.force)}:sigmaR=0.12`, `bilateral=sigmaS=${r3(3 + 8 * p.force)}:sigmaR=0.1`, 'eq=saturation=1.25:contrast=1.08', 'unsharp=5:5:0.8'],
+    css: (p, I) => ({ filter: `saturate(${mix(1, 1.25, I)}) contrast(${mix(1, 1.08, I)}) blur(${0.6 * p.force * I}px)` }) },
+
+  // ---------- profissional ----------
+  { id: 'splash', label: 'Cor única', group: 'pro', approx: true, params: [O('hue', 'Cor que fica', HUE_OPTS, 0), P('tol', 'Tolerância', 0.4), P('soft', 'Suavidade', 0.3)],
+    ff: (p) => [`colorhold=color=${hueOf(p.hue)[2]}:similarity=${r3(0.08 + 0.4 * p.tol)}:blend=${r3(0.02 + 0.3 * p.soft)}`],
+    css: (p, I) => ({ filter: `saturate(${mix(1, 0.35, I)})` }) },
+  { id: 'hsl', label: 'Correção seletiva', group: 'pro', approx: true, params: [O('hue', 'Cor a corrigir', HUE_OPTS, 0), P('sat', 'Saturação', 0.7), P('shift', 'Tom', 0.5), P('light', 'Luminosidade', 0.5)],
+    ff: (p) => [`huesaturation=hue=${Math.round((p.shift - 0.5) * 120)}:saturation=${r3((p.sat - 0.5) * 2)}:intensity=${r3((p.light - 0.5) * 0.6)}:colors=${hueOf(p.hue)[0]}:strength=1`],
+    css: (p, I) => ({ filter: `saturate(${mix(1, 1 + (p.sat - 0.5) * 0.6, I)}) hue-rotate(${(p.shift - 0.5) * 40 * I}deg)` }) },
+  { id: 'clarity', label: 'Nitidez e detalhe', group: 'pro', params: [P('force', 'Força', 0.5)],
+    ff: (p) => [`unsharp=7:7:${r3(0.4 + 1.6 * p.force)}:5:5:0`, `eq=contrast=${r3(1 + 0.06 * p.force)}`],
+    css: (p, I) => ({ filter: `contrast(${mix(1, 1 + 0.12 * p.force, I)})` }) },
+
   // ---------- redes sociais ----------
   { id: 'flash', label: 'Flash', group: 'social', params: [P('rate', 'Ritmo', 0.5)],
     ff: (p, { T }) => { const per = r3(1.2 - 0.9 * p.rate); return [`eq=brightness='0.6*lt(mod(${T},${per}),0.07)':eval=frame`]; },
@@ -150,7 +211,8 @@ export const newFxClip = (id, start, dur, uid) => {
 // explode (encadear um split por efeito fica exponencialmente lento a partir de uma dúzia).
 export function fxGraphAll(clips, acc, { W, H, FPS, dur }) {
   const fr = v => Math.round(v * FPS) / FPS;
-  const act = clips.filter(c => BY_ID.get(c.fx) && !c.off && fxAmount(c) > 0 && c.dur > 0)
+  const anim = c => c.keyframes?.amount?.length > 0;
+  const act = clips.filter(c => BY_ID.get(c.fx) && !c.off && (fxAmount(c) > 0 || anim(c)) && c.dur > 0)
     .map(c => ({ c, s: fr(Math.max(0, c.start)), e: fr(Math.min(dur, c.start + c.dur)) })).filter(x => x.e - x.s > 0.5 / FPS);
   if (!act.length) return null;
   const cuts = [...new Set(act.flatMap(x => [x.s, x.e]))].sort((a, b) => a - b), segs = [];
@@ -159,29 +221,33 @@ export function fxGraphAll(clips, acc, { W, H, FPS, dur }) {
     if (on.length) segs.push({ a, b, on });
   }
   if (!segs.length) return null;
-  const lines = [`[${acc}]split=${segs.length + 1}[fxb]${segs.map((_, k) => `[fxs${k}]`).join('')}`];
+  const lines = [`[${acc}]split=${segs.length + 1}[fxb]${segs.map((_, k) => `[fxs${k}]`).join('')}`], cmds = [];
   let base = 'fxb';
   segs.forEach(({ a, b, on }, k) => {
     let cur = `fxk${k}`;
     lines.push(`[fxs${k}]trim=start=${r3(a)}:end=${r3(b)}[${cur}]`);
     on.forEach(({ c }, j) => {
-      const d = BY_ID.get(c.fx), I = fxAmount(c), u = `fx${k}_${j}`;
-      const out = d.ff(fxParams(c), { W, H, FPS, len: b - a, t0: a, T: `(t-${r3(c.start)})` });
+      const d = BY_ID.get(c.fx), A = anim(c), I = A ? 0.5 : fxAmount(c), u = `fx${k}_${j}`;
+      const out = d.ff(fxParams(c), { W, H, FPS, len: b - a, t0: a, cs: c.start, T: `(t-${r3(c.start)})` });
       const src = I < 0.999 ? `${u}s` : cur;
       if (I < 0.999) lines.push(`[${cur}]format=yuv420p,split[${u}m][${u}s]`);
       if (Array.isArray(out)) lines.push(`[${src}]${[...out.filter(Boolean), 'format=yuv420p'].join(',')}[${u}e]`);
       else { lines.push(`[${src}]null[${u}i]`, ...out.lines(`${u}i`, `${u}x`, `${u}_`), `[${u}x]format=yuv420p[${u}e]`); }
-      if (I < 0.999) { lines.push(`[${u}e][${u}m]blend=all_mode=normal:all_opacity=${r3(I)}[${u}o]`); cur = `${u}o`; } else cur = `${u}e`;
+      if (A) { // intensidade animada: o blend muda de opacidade por comandos (tempo da linha de tempo)
+        const kf = sortKf(c.keyframes.amount), op = t => r3(Math.min(1, Math.max(0, kfValue(kf, t - c.start, 1))));
+        let last = op(a); lines.push(`[${u}e][${u}m]blend@fa${k}_${j}=all_mode=normal:all_opacity=${last}[${u}o]`); cur = `${u}o`;
+        for (let f = Math.ceil(a * FPS) + 1; f / FPS < b; f++) { const v = op(f / FPS); if (v !== last) { cmds.push(`${r3(f / FPS)} blend@fa${k}_${j} all_opacity ${v};`); last = v; } }
+      } else if (I < 0.999) { lines.push(`[${u}e][${u}m]blend=all_mode=normal:all_opacity=${r3(I)}[${u}o]`); cur = `${u}o`; } else cur = `${u}e`;
     });
     lines.push(`[${base}][${cur}]overlay=eof_action=pass:enable='between(t,${r3(a)},${r3(b - 0.5 / FPS)})'[fxo${k}]`);
     base = `fxo${k}`;
   });
-  return { lines, out: base };
+  return { lines, out: base, cmds };
 }
 
 // visor: o que aplicar no instante `lt` do clip
 export function fxStyle(c, lt, dims) {
-  const d = BY_ID.get(c.fx); const I = fxAmount(c);
+  const d = BY_ID.get(c.fx); const I = c.keyframes?.amount?.length ? Math.min(1, Math.max(0, kfValue(c.keyframes.amount, lt, 1))) : fxAmount(c);
   if (!d || c.off || I <= 0) return null;
   return d.css(fxParams(c), I, lt, dims) || {};
 }

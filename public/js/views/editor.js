@@ -11,6 +11,10 @@ import { ANIM_IN, ANIM_OUT, ANIM_LOOP, animAt, hasAnim } from '../shared/animati
 import { SCENES, SCENE_GROUPS, SCENE_STYLES, sceneDef, buildSceneHtml, wrapCustomHtml } from '../shared/scenes.js';
 import { planAutoEdit, applyCuts, fillerRanges, GRADES, REASONS } from '../shared/autoedit.js';
 import { EFFECTS, FX_GROUPS, effectDef, fxLabel, fxStyle, newFxClip } from '../shared/effects.js';
+import { kfValue, setKf, removeKf, kfIndexAt, kfTimes, hasKf, splitKeyframes, KF_CLIP, KF_FX, kfSpec } from '../shared/keyframes.js';
+import { openCurves } from './curves.js';
+import { applyActions, projectSummary } from '../shared/assistant.js';
+import { particleLayers, drawParticles } from '../shared/particles.js';
 import { clipGeometry, followPoints, pointAt, samplePathAt, faceTracks, motionTemplates, drawScope, retimeToBeats } from './editor-extras.js';
 
 // ---------- utilitários do modelo ----------
@@ -19,6 +23,23 @@ const end = c => c.start + len(c);
 const timed = t => t.kind === 'text' || t.kind === 'fx'; // clips com início + duração (sem ficheiro)
 const tEnd = (t, c) => timed(t) ? c.start + c.dur : end(c);
 const r3 = v => Math.round(v * 1000) / 1000;
+// barra de ícones do painel esquerdo
+const RAIL = {
+  media: ['Média', '<path d="M4 5h16v14H4z"/><path d="m10 9 5 3-5 3z"/>'],
+  text: ['Texto', '<path d="M5 6V4h14v2M12 4v16M9 20h6"/>'],
+  gfx: ['Gráficos', '<rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M6 10h8M6 7h12"/>'],
+  sfx: ['Sons', '<path d="M9 18V6l10-2v12"/><circle cx="6" cy="18" r="3"/><circle cx="16" cy="16" r="3"/>'],
+  trans: ['Transições', '<rect x="3" y="5" width="8" height="14" rx="1.5"/><rect x="13" y="5" width="8" height="14" rx="1.5"/><path d="m9 12 6 0"/>'],
+  anim: ['Animação', '<circle cx="8" cy="12" r="4"/><path d="M14 8h4M14 12h6M14 16h4"/>'],
+  fx: ['Efeitos', '<path d="m12 3 1.8 4.6L18 9l-4.2 1.4L12 15l-1.8-4.6L6 9l4.2-1.4z"/><path d="m18 15 .8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z"/>'],
+  scenes: ['Cenas', '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M7 9l3 2-3 2M12 13h4"/>'],
+  captions: ['Legendas', '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 13h4M13 13h4M7 16h10"/>'],
+  script: ['Transcrição', '<path d="M6 3h9l4 4v14H6z"/><path d="M9 10h7M9 14h7M9 18h4"/>'],
+  assist: ['Assistente', '<path d="M12 3a7 7 0 0 1 7 7c0 3.9-3.1 7-7 7H8l-4 3v-5.3A7 7 0 0 1 12 3z"/><path d="M9 10h.01M12 10h.01M15 10h.01"/>'],
+  mcam: ['Multicâmara', '<rect x="2" y="6" width="9" height="7" rx="1"/><rect x="13" y="6" width="9" height="7" rx="1"/><path d="M6 17h12"/>'],
+};
+const railHTML = () => Object.entries(RAIL).filter(([k]) => k !== 'mcam' || P.multicam)
+  .map(([k, [l, svg]]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}" aria-pressed="${k === leftTab}" title="${l}"><svg viewBox="0 0 24 24" aria-hidden="true">${svg}</svg><span>${l}</span></button>`).join('');
 const ICON = {
   image: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></svg>',
   crop: '<svg viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg>',
@@ -128,14 +149,24 @@ function fxLayerCSS(l, k) {
     case 'leak': return o + `mix-blend-mode:screen;background:radial-gradient(circle at ${50 + 45 * Math.cos((l.a || 0) * Math.PI / 180)}% ${50 + 40 * Math.sin((l.a || 0) * Math.PI / 180)}%, rgba(255,122,0,.95), rgba(255,45,111,.55) 35%, transparent 70%)`;
     case 'fog': return o + `mix-blend-mode:screen;background:radial-gradient(ellipse 60% 40% at ${30 + 10 * Math.sin((l.a || 0) * 0.4)}% 40%, rgba(255,255,255,.7), transparent 70%), radial-gradient(ellipse 50% 35% at ${70 - 10 * Math.cos((l.a || 0) * 0.3)}% 65%, rgba(255,255,255,.6), transparent 70%)`;
     case 'flash': return o + 'background:#fff';
+    case 'flare': { const w = 1280 * k; return o + 'mix-blend-mode:screen;background:' + l.spots.map(p => `radial-gradient(circle ${Math.max(2, p.r * w).toFixed(0)}px at ${(p.x * 100).toFixed(1)}% ${(p.y * 100).toFixed(1)}%, rgba(${p.col.join(',')},${p.a}), transparent)`).join(','); }
+    case 'particles': return o + 'mix-blend-mode:screen';
     default: return 'display:none';
   }
 }
+const partCache = new Map();
 function paintFxLayers(host, layers, k) {
   let box = host.querySelector(':scope > .fxl');
   if (!layers.length) { box?.remove(); return; }
   if (!box) { box = h('<div class="fxl" aria-hidden="true"></div>'); host.append(box); }
-  box.innerHTML = layers.map(l => `<i style="${fxLayerCSS(l, k)}"></i>`).join('');
+  box.innerHTML = layers.map((l, i) => l.type === 'particles' ? `<canvas data-pl="${i}" style="${fxLayerCSS(l, k)}"></canvas>` : `<i style="${fxLayerCSS(l, k)}"></i>`).join('');
+  for (const cv of box.querySelectorAll('canvas[data-pl]')) {
+    const l = layers[Number(cv.dataset.pl)], W = Math.max(2, Math.round(host.clientWidth)), H = Math.max(2, Math.round(host.clientHeight));
+    cv.width = W; cv.height = H; cv.style.width = '100%'; cv.style.height = '100%';
+    const key = `${l.kind}|${l.p.density}|${l.p.size}|${l.p.speed}|${W}`;
+    let L = partCache.get(key); if (!L) { L = particleLayers(l.kind, l.p, W); partCache.set(key, L); if (partCache.size > 12) partCache.delete(partCache.keys().next().value); }
+    drawParticles(cv.getContext('2d'), L, l.t, W, H, 1);
+  }
 }
 // efeitos ativos no instante t (pistas «Efeitos» visíveis)
 function fxActiveAt(t) {
@@ -294,10 +325,12 @@ function layout() {
     <button class="btn sm primary" id="exportBtn">Exportar</button>
   </div>
   <div class="ed-main">
+    <nav class="ed-rail" id="ltabs" aria-label="Painéis do editor">${railHTML()}</nav>
     <aside class="ed-left">
-      <div class="ed-tabs" id="ltabs">${[['media', 'Media'], ['text', 'Texto'], ['gfx', 'Gráficos'], ['sfx', 'Sons'], ['trans', 'Transições'], ['anim', 'Animação'], ['fx', 'Efeitos'], ['scenes', 'Cenas'], ['captions', 'Legendas'], ['script', 'Transcrição'], ...(P.multicam ? [['mcam', 'Multicâmara']] : [])].map(([k, l]) => `<button data-t="${k}" class="${k === leftTab ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <h3 class="ed-ptitle" id="ptitle">${RAIL[leftTab]?.[0] || ''}</h3>
       <div class="ed-pane" id="lpane"></div>
     </aside>
+    <div class="ed-rz" data-rz="left" role="separator" aria-orientation="vertical" aria-label="Largura do painel esquerdo" tabindex="0"></div>
     <section class="ed-center">
       <div class="stage-wrap" id="stageWrap"><div class="stage" id="stage"></div><div class="scopes" id="scopes" hidden></div></div>
       <div class="transport">
@@ -310,6 +343,7 @@ function layout() {
         <button class="btn sm" id="exactBtn" title="Renderiza este fotograma exatamente como na exportação (cor, chroma, legendas finais)">Fotograma exato</button>
       </div>
     </section>
+    <div class="ed-rz" data-rz="right" role="separator" aria-orientation="vertical" aria-label="Largura do inspetor" tabindex="0"></div>
     <aside class="ed-right"><div class="ed-pane" id="insp"></div></aside>
   </div>
   <div class="ed-tl" id="tl">
@@ -359,7 +393,33 @@ function bindTop() {
 
 // ---------- painel esquerdo ----------
 function bindLeft() {
-  $('#ltabs', el).onclick = e => { const b = e.target.closest('button'); if (!b) return; leftTab = b.dataset.t; $$('#ltabs button', el).forEach(x => x.classList.toggle('on', x === b)); renderLeft(); };
+  $('#ltabs', el).onclick = e => { const b = e.target.closest('button'); if (!b) return; setLeftTab(b.dataset.t); };
+  bindPanelResize();
+}
+function setLeftTab(t) {
+  leftTab = t;
+  $$('#ltabs button', el).forEach(x => { x.classList.toggle('on', x.dataset.t === t); x.setAttribute('aria-pressed', x.dataset.t === t); });
+  const pt = $('#ptitle', el); if (pt) pt.textContent = RAIL[t]?.[0] || '';
+  renderLeft();
+}
+// painéis laterais com largura ajustável (arrastar a divisória; duplo clique repõe), guardada neste Mac
+const PANEL = { left: [300, 220, 560], right: [320, 260, 560] };
+function panelWidth(side) { const v = Number(localStorage.getItem(`nulls.panel.${side}`)); const [d, lo, hi] = PANEL[side]; return v ? clamp(v, lo, hi) : d; }
+function applyPanels() { const m = $('.ed-main', el); if (!m) return; m.style.setProperty('--ed-left', panelWidth('left') + 'px'); m.style.setProperty('--ed-right', panelWidth('right') + 'px'); }
+function bindPanelResize() {
+  applyPanels();
+  for (const hd of $$('.ed-rz', el)) {
+    const side = hd.dataset.rz, [d, lo, hi] = PANEL[side];
+    const set = v => { localStorage.setItem(`nulls.panel.${side}`, String(Math.round(clamp(v, lo, hi)))); applyPanels(); window.dispatchEvent(new Event('resize')); };
+    hd.onpointerdown = e => {
+      e.preventDefault(); hd.setPointerCapture(e.pointerId); hd.classList.add('on');
+      const x0 = e.clientX, w0 = panelWidth(side);
+      hd.onpointermove = ev => set(side === 'left' ? w0 + ev.clientX - x0 : w0 - (ev.clientX - x0));
+      hd.onpointerup = () => { hd.onpointermove = null; hd.classList.remove('on'); };
+    };
+    hd.ondblclick = () => set(d);
+    hd.onkeydown = e => { const st = e.shiftKey ? 40 : 10; if (e.key === 'ArrowLeft') set(panelWidth(side) + (side === 'left' ? -st : st)); if (e.key === 'ArrowRight') set(panelWidth(side) + (side === 'left' ? st : -st)); };
+  }
 }
 function renderLeft() {
   const pane = $('#lpane', el); if (!pane) return;
@@ -506,6 +566,7 @@ function renderLeft() {
     $('#capCensor', pane).onchange = e => up(c => c.censor = e.target.value.split(',').map(s => s.trim()).filter(Boolean));
     if ($('#capTr', pane)) $('#capTr', pane).onclick = async () => { for (const a of missing) await api(`/api/assets/${a.id}/transcribe`, { method: 'POST', body: { lang: 'auto', brandId: P.brandId } }).catch(e => toast(e.message, true)); kickJobs(); toast('Transcrição em curso — as legendas aparecem quando terminar'); };
   } else if (leftTab === 'script') renderScript(pane);
+  else if (leftTab === 'assist') renderAssistant(pane);
   pane.scrollTop = scroll;
 }
 
@@ -524,6 +585,52 @@ function timelineWords() {
     }
   }
   return out.sort((a, b) => a.s - b.s);
+}
+// ---------- assistente de edição ----------
+const assistLog = new Map(); // por projeto, nesta sessão
+const AS_EXAMPLES = ['Põe legendas de 2 palavras', 'Transições suaves em todos os cortes', 'Tira as pausas e as muletas', 'Efeito chuva em todo o vídeo', 'Título «Bem-vindos» no início', 'Passa para formato vertical', 'Música mais baixa quando falo'];
+let asEngine = null;
+function renderAssistant(pane) {
+  const log = assistLog.get(P.id) || [];
+  pane.innerHTML = `<div class="as">
+    <p class="muted" style="margin:0">Pede uma alteração por palavras. O assistente usa as ferramentas do editor e aplica tudo num só passo: ⌘Z desfaz.</p>
+    <div class="as-log" id="asLog" aria-live="polite">${log.map(m => asMsgHTML(m)).join('') || '<div class="as-empty muted">Ainda sem pedidos.</div>'}</div>
+    ${log.length ? `<details class="as-more"><summary class="muted">Exemplos de pedidos</summary><div class="as-chips">${AS_EXAMPLES.map(x => `<button class="chip" data-ex="${esc(x)}">${esc(x)}</button>`).join('')}</div></details>`
+      : `<div class="as-chips">${AS_EXAMPLES.map(x => `<button class="chip" data-ex="${esc(x)}">${esc(x)}</button>`).join('')}</div>`}
+    <form class="as-form" id="asForm"><textarea id="asIn" rows="3" placeholder="O que queres fazer?" aria-label="Pedido ao assistente"></textarea>
+      <div class="row"><span class="as-eng muted" id="asEng">${asEngine == null ? 'A ver o modelo local…' : asEngine ? `Modelo local: ${esc(asEngine)}` : 'Sem Ollama: só pedidos simples'}</span><button class="btn sm primary" type="submit" id="asGo">Enviar</button></div></form>
+  </div>`;
+  const box = $('#asLog', pane); box.scrollTop = box.scrollHeight;
+  if (asEngine == null) api('/api/llm').then(r => { asEngine = r.model || ''; const e = $('#asEng', el); if (e) e.textContent = asEngine ? `Modelo local: ${asEngine}` : 'Sem Ollama: só pedidos simples'; }).catch(() => { asEngine = ''; });
+  const input = $('#asIn', pane);
+  input.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#asForm', pane).requestSubmit(); } };
+  pane.onclick = e => {
+    const ex = e.target.closest('[data-ex]'); if (ex) { input.value = ex.dataset.ex; input.focus(); return; }
+    if (e.target.closest('[data-asundo]')) { doUndo(); toast('Alteração do assistente desfeita'); }
+  };
+  $('#asForm', pane).onsubmit = async e => {
+    e.preventDefault(); const msg = input.value.trim(); if (!msg) return;
+    const log2 = assistLog.get(P.id) || []; assistLog.set(P.id, log2);
+    log2.push({ role: 'user', text: msg }); log2.push({ role: 'bot', text: 'A pensar…', pending: true });
+    input.value = ''; renderLeft();
+    const words = timelineWords();
+    try {
+      const r = await api('/api/assistant', { method: 'POST', body: { message: msg, history: log2.filter(m => !m.pending).slice(-6),
+        summary: projectSummary(P, { playhead, selected: sel, assetName: id => assetById(id)?.name || 'clip', hasWords: words.length > 0 }) } });
+      let res = { done: [], skipped: [] };
+      if (r.actions?.length) mutate(() => { res = applyActions(P, r.actions, { uid, playhead, selected: sel, words, assetKind: id => assetById(id)?.kind }); });
+      const sk = r.actions?.find(a => a.op === 'seek'); if (sk) seek(sk.at);
+      log2.pop(); log2.push({ role: 'bot', text: r.reply, done: res.done, skipped: res.skipped, engine: r.engine, undo: res.done.length > 0 });
+    } catch (err) { log2.pop(); log2.push({ role: 'bot', text: `Não consegui: ${err.message}` }); }
+    if (leftTab === 'assist') renderLeft();
+  };
+}
+function asMsgHTML(m) {
+  if (m.role === 'user') return `<div class="as-m me">${esc(m.text)}</div>`;
+  return `<div class="as-m bot ${m.pending ? 'pending' : ''}"><div>${esc(m.text)}</div>
+    ${m.done?.length ? `<ul>${m.done.map(d => `<li>✓ ${esc(d)}</li>`).join('')}</ul>` : ''}
+    ${m.skipped?.length ? `<ul class="sk">${m.skipped.map(d => `<li>! ${esc(d)}</li>`).join('')}</ul>` : ''}
+    ${m.undo ? '<button class="link" data-asundo>Desfazer</button>' : ''}${m.engine ? `<small class="muted">${m.engine === 'regras' ? 'regras locais' : esc(m.engine)}</small>` : ''}</div>`;
 }
 function renderScript(pane) {
   const words = timelineWords();
@@ -735,6 +842,63 @@ function cutRanges(ranges) {
 // ---------- inspetor ----------
 function selectedClip() { if (sel.size !== 1) return null; const r = findClip([...sel][0]); return r.c ? r : null; }
 const srow = (label, id, min, max, step, val, out) => `<div class="srow"><span>${label}</span><input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${val}"><output id="${id}O">${out ?? fmtNum(val, step)}</output></div>`;
+// linha com fotograma-chave: o valor mostrado é o do cursor; ◆ = há um ponto aqui, ◇ = não há
+const clipT = c => clamp(playhead - c.start, 0, c.dur ?? len(c));
+const kfTol = () => 0.5 / (P.fps || 30);
+function kfState(c, k) { const arr = c.keyframes?.[k]; if (!arr?.length) return ''; return kfIndexAt(arr, clipT(c), kfTol()) >= 0 ? 'on' : 'has'; }
+function srowK(label, id, k, c, fx) {
+  const sp = kfSpec(k, fx), v = kfValue(c.keyframes?.[k], clipT(c), sp.base(c)), st = kfState(c, k);
+  return `<div class="srow kfrow" data-kfrow="${k}" data-id="${id}"><span>${label}</span><input type="range" id="${id}" min="${sp.min}" max="${sp.max}" step="${sp.step}" value="${v}"><output id="${id}O">${fmtNum(v, sp.step)}</output>
+    <button class="kfb ${st}" data-kf="${k}" aria-pressed="${st === 'on'}" aria-label="Fotograma-chave de ${esc(label)}" title="${st === 'on' ? 'Tirar o fotograma-chave deste instante' : 'Criar fotograma-chave neste instante'}">${st === 'on' ? '◆' : '◇'}</button></div>`;
+}
+function kfBar(c, fx) {
+  const ts = kfTimes(c.keyframes); if (!ts.length) return `<span class="hint">◇ cria um fotograma-chave no cursor. Com pontos, mexer no valor cria ou muda o ponto desse instante.</span>`;
+  return `<div class="kfbar"><button class="btn sm" data-kfnav="-1" aria-label="Fotograma-chave anterior">◀</button><span class="muted">${ts.length} instante${ts.length === 1 ? '' : 's'} com pontos</span><button class="btn sm" data-kfnav="1" aria-label="Fotograma-chave seguinte">▶</button><button class="btn sm primary" data-x="curves">Curvas…</button></div>`;
+}
+// muda um parâmetro: com fotogramas-chave cria/atualiza o ponto do cursor; sem eles muda o valor fixo
+function setParam(c, k, v, fx) {
+  if (c.keyframes?.[k]?.length) { c.keyframes[k] = setKf(c.keyframes[k], clipT(c), v, kfTol()); return; }
+  if (fx) { c.amount = v; return; }
+  if (k === 'opacity') c.opacity = v; else (c.transform ||= {})[k] = v;
+}
+function toggleKf(c, k, fx) {
+  const sp = kfSpec(k, fx), t = clipT(c), arr = c.keyframes?.[k] || [];
+  mutate(() => {
+    if (kfIndexAt(arr, t, kfTol()) >= 0) { const left = removeKf(arr, t, kfTol()); c.keyframes ||= {}; if (left.length) c.keyframes[k] = left; else delete c.keyframes[k]; }
+    else { c.keyframes ||= {}; c.keyframes[k] = setKf(arr, t, kfValue(arr, t, sp.base(c)), kfTol()); }
+    if (c.keyframes && !Object.keys(c.keyframes).length) c.keyframes = null;
+  });
+}
+function bindKf(box, c, fx) {
+  for (const row of $$('[data-kfrow]', box)) { const k = row.dataset.kfrow; bindSrow(box, row.dataset.id, v => { live(() => setParam(c, k, v, fx)); refreshKf(); }, fx ? v => v.toFixed(2) : undefined); }
+  if (box._kf) box.removeEventListener('click', box._kf, true);
+  box._kf = e => {
+    const b = e.target.closest('[data-kf]'); if (b) { e.stopPropagation(); return toggleKf(c, b.dataset.kf, fx); }
+    const nv = e.target.closest('[data-kfnav]'); if (nv) { e.stopPropagation(); const ts = kfTimes(c.keyframes), t = clipT(c), d = Number(nv.dataset.kfnav);
+      const nx = d > 0 ? ts.find(x => x > t + kfTol()) : [...ts].reverse().find(x => x < t - kfTol()); if (nx != null) seek(c.start + nx); return; }
+    if (e.target.closest('[data-x="curves"]')) { e.stopPropagation(); curvesFor(c, fx); }
+  };
+  box.addEventListener('click', box._kf, true);
+}
+let curvesDlg = null;
+function curvesFor(c, fx, first) {
+  curvesDlg = openCurves({ clip: c, fx, length: () => fx ? c.dur : len(c), now: () => clipT(c),
+    live: fn => live(fn), mutate: fn => mutate(fn), seekClip: t => seek(c.start + t), onChange: () => { renderStage(); refreshKf(); } }, first);
+}
+// ao mexer o cursor: atualiza os valores e os ◆ do inspetor sem o redesenhar
+function refreshKf() {
+  const box = $('#insp', el), s = selectedClip(); if (!box || !s) return;
+  const fx = s.t.kind === 'fx';
+  for (const row of $$('[data-kfrow]', box)) {
+    const k = row.dataset.kfrow, sp = kfSpec(k, fx), v = kfValue(s.c.keyframes?.[k], clipT(s.c), sp.base(s.c)), st = kfState(s.c, k);
+    const i = $('input', row), o = $('output', row), b = $('.kfb', row);
+    if (document.activeElement !== i) i.value = v; o.textContent = fmtNum(v, sp.step);
+    b.className = `kfb ${st}`; b.textContent = st === 'on' ? '◆' : '◇'; b.setAttribute('aria-pressed', st === 'on');
+  }
+  const bar = $('.kfbar', box) || $('[data-kfrow]:last-of-type + .hint', box) || $$('.hint', box).find(x => x.textContent.startsWith('◇'));
+  if (bar) { const nb = h(kfBar(s.c, fx)); if (bar.outerHTML !== nb.outerHTML) bar.replaceWith(nb); }
+  curvesDlg?.refresh?.();
+}
 const fmtNum = (v, step) => step >= 1 ? String(Math.round(v)) : Number(v).toFixed(step < 0.1 ? 2 : 1);
 function bindSrow(root, id, fn, fmt) {
   const i = $('#' + id, root), o = $('#' + id + 'O', root); if (!i) return;
@@ -778,14 +942,14 @@ function renderInspector() {
     ${t.multicam && P.multicam ? `<section><span class="sec">Multicâmara</span><div class="seg small" id="mcang">${P.multicam.angles.map((g, k) => `<button data-v="${k}" class="${c.mcAngle === k ? 'on' : ''}">${k + 1}. ${esc(g.name)}</button>`).join('')}</div><span class="hint">Muda o ângulo deste plano. Teclas 1–${P.multicam.angles.length} cortam no cursor.</span></section>` : ''}
     ${!isAud ? `<section><span class="sec">Enquadramento</span>
       <div class="seg small" id="fit"><button data-v="fill" class="${c.fit !== 'fit' ? 'on' : ''}">Preencher</button><button data-v="fit" class="${c.fit === 'fit' ? 'on' : ''}">Mostrar tudo</button></div>
-      ${srow('Escala', 'sc', 0.05, 3, 0.01, tr.scale ?? 1)}${srow('Posição X', 'px', -1, 1, 0.01, tr.x || 0)}${srow('Posição Y', 'py', -1, 1, 0.01, tr.y || 0)}
-      ${srow('Rotação', 'rot', -180, 180, 1, tr.rotation || 0)}${srow('Opacidade', 'op', 0, 1, 0.01, c.opacity ?? 1)}
+      ${srowK('Escala', 'sc', 'scale', c)}${srowK('Posição X', 'px', 'x', c)}${srowK('Posição Y', 'py', 'y', c)}
+      ${srowK('Rotação', 'rot', 'rotation', c)}${srowK('Opacidade', 'op', 'opacity', c)}
+      ${kfBar(c)}
       <div class="actions"><button class="btn sm primary" data-cmd="crop">Recortar imagem…</button>${hasCrop(c.crop) ? '<button class="btn sm" data-x="cropClear">Tirar recorte</button>' : ''}</div>
       <div class="actions"><button class="btn sm" data-x="pip">Picture-in-picture</button><button class="btn sm" data-x="splitL">Ecrã dividido ◧</button><button class="btn sm" data-x="splitR">◨</button><button class="btn sm" data-x="reset">Repor</button></div>
       <details><summary class="muted" style="cursor:pointer">Recorte fino e animação</summary><div style="display:grid;gap:8px;margin-top:8px">
         ${srow('Corte esq.', 'cl', 0, 0.9, 0.005, c.crop?.l || 0)}${srow('Corte dir.', 'cr', 0, 0.9, 0.005, c.crop?.r || 0)}${srow('Corte topo', 'ct', 0, 0.9, 0.005, c.crop?.t || 0)}${srow('Corte baixo', 'cb', 0, 0.9, 0.005, c.crop?.b || 0)}
         <div class="actions"><button class="btn sm" data-x="kbIn">Zoom lento (Ken Burns)</button><button class="btn sm" data-x="kbOut">Afastar lento</button><button class="btn sm" data-x="kfClear">Tirar animação</button></div>
-        ${c.keyframes?.scale?.length ? `<span class="muted" style="font-size:12px">Animação: ${c.keyframes.scale.length} fotogramas-chave de escala</span>` : ''}
       </div></details></section>
     <section><span class="sec">Mistura e máscara</span>
       <label class="field"><span>Modo de mistura</span><select id="blend">${[['normal', 'Normal'], ['screen', 'Ecrã (clarear)'], ['multiply', 'Multiplicar (escurecer)'], ['overlay', 'Sobrepor'], ['softlight', 'Luz suave'], ['lighten', 'Clarear'], ['darken', 'Escurecer'], ['addition', 'Adicionar'], ['difference', 'Diferença']].map(([v, l]) => `<option value="${v}" ${(c.blend || 'normal') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -843,8 +1007,7 @@ function renderInspector() {
   box.scrollTop = scroll;
   const set = fn => live(fn);
   const T = () => (c.transform ||= {});
-  bindSrow(box, 'sc', v => set(() => T().scale = v)); bindSrow(box, 'px', v => set(() => T().x = v)); bindSrow(box, 'py', v => set(() => T().y = v));
-  bindSrow(box, 'rot', v => set(() => T().rotation = v)); bindSrow(box, 'op', v => set(() => c.opacity = v));
+  bindKf(box, c, false);
   for (const k of ['l', 'r', 't', 'b']) bindSrow(box, 'c' + k, v => set(() => { const cr = c.crop ||= {}, o = { l: 'r', r: 'l', t: 'b', b: 't' }[k]; cr[k] = Math.min(v, 0.95 - (cr[o] || 0)); keepAngleCrop(c); }));
   bindSrow(box, 'rfo', v => set(() => (c.reframe ||= { mode: 'auto' }).offset = v));
   bindSrow(box, 'trd', v => set(() => { if (c.transition) c.transition.dur = v; }));
@@ -898,7 +1061,7 @@ function renderInspector() {
     if (x === 'kbIn') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1 }, { t: r3(len(c)), v: 1.18 }] }; });
     if (x === 'kbOut') mutate(() => { c.keyframes = { scale: [{ t: 0, v: 1.18 }, { t: r3(len(c)), v: 1 }] }; });
     if (x === 'kfClear') mutate(() => { c.keyframes = null; });
-    if (x === 'animTab') { leftTab = 'anim'; $$('#ltabs button', el).forEach(b => b.classList.toggle('on', b.dataset.t === 'anim')); renderLeft(); }
+    if (x === 'animTab') setLeftTab('anim');
     if (x === 'track') requestTrack(a);
     if (x === 'drawMask') drawMask(c);
     if (x === 'trackObj') pickObject(c, a);
@@ -931,8 +1094,9 @@ function renderFxInspector(box, c, scroll) {
       <span class="muted" style="font-size:12px">${esc(FX_GROUPS.find(g => g[0] === d.group)?.[1] || '')} · início ${fmtTC(c.start, P.fps)} · duração ${fmtT(c.dur, 1)}</span>
       <div class="actions"><button class="btn sm" data-cmd="split">Dividir</button><button class="btn sm" data-cmd="dup">Duplicar</button><button class="btn sm danger" data-cmd="delete">Apagar</button></div></section>
     <section><span class="sec">Afinação</span>
-      ${srow('Intensidade', 'fxAmt', 0, 1, 0.01, c.amount ?? 1)}
-      ${d.params.map(p => srow(esc(p.label), `fxp_${p.k}`, p.min, p.max, p.step, pv[p.k] ?? p.def)).join('')}
+      ${srowK('Intensidade', 'fxAmt', 'amount', c, true)}${kfBar(c, true)}
+      ${d.params.map(p => p.options ? `<div class="fxopt"><span class="muted">${esc(p.label)}</span><div class="seg small" data-fxo="${p.k}">${p.options.map((o, i) => `<button data-v="${i}" class="${Math.round(pv[p.k] ?? p.def) === i ? 'on' : ''}">${esc(o)}</button>`).join('')}</div></div>`
+        : srow(esc(p.label), `fxp_${p.k}`, p.min, p.max, p.step, pv[p.k] ?? p.def)).join('')}
       <button class="btn sm ${fxCompare ? 'on' : ''}" id="fxCmp" style="width:100%;margin-top:6px" aria-pressed="${fxCompare}">${fxCompare ? 'A ver o original — clica para voltar' : 'Comparar com o original'}</button>
       ${d.approx ? '<span class="hint">No visor este efeito é aproximado. Usa «Fotograma exato» para ver o resultado final.</span>' : ''}</section>
     <section><span class="sec">Tempo</span>
@@ -941,8 +1105,9 @@ function renderFxInspector(box, c, scroll) {
       <span class="hint">Aplica-se a tudo o que está nas pistas de vídeo durante este tempo; os textos e as legendas ficam por cima, sem efeito.</span></section>
   </div>`;
   box.scrollTop = scroll;
-  bindSrow(box, 'fxAmt', v => live(() => c.amount = v), v => v.toFixed(2));
-  for (const p of d.params) bindSrow(box, `fxp_${p.k}`, v => live(() => pv[p.k] = v), v => v.toFixed(2));
+  bindKf(box, c, true);
+  for (const p of d.params) if (!p.options) bindSrow(box, `fxp_${p.k}`, v => live(() => pv[p.k] = v), v => v.toFixed(2));
+  for (const g of $$('[data-fxo]', box)) g.onclick = e => { const b = e.target.closest('button'); if (b) mutate(() => { pv[g.dataset.fxo] = Number(b.dataset.v); }); };
   bindSrow(box, 'fxDur', v => live(() => c.dur = v));
   $('#fxOn', box).onchange = e => mutate(() => { c.off = !e.target.checked || undefined; });
   $('#fxCmp', box).onclick = () => { fxCompare = !fxCompare; renderInspector(); renderStage(); };
@@ -1054,7 +1219,7 @@ function renderTimeline() {
   for (const c of (P.comments || []).filter(c => !c.resolved)) rh += `<div class="cm" style="left:${c.t * zoom}px" title="${esc(c.text)}"></div>`;
   $('#ruler', el).innerHTML = rh;
   const ord = orderedTracks();
-  $('#heads', el).innerHTML = `<div class="ruler-pad"></div>` + ord.map(t => `<div class="thead" style="height:${TRACK_H[t.kind]}px" data-track="${t.id}">
+  $('#heads', el).innerHTML = `<div class="ruler-pad"></div>` + ord.map(t => `<div class="thead" style="height:${TRACK_H[t.kind]}px" data-track="${t.id}" data-kind="${t.kind}">
     <span class="tn" title="${esc(t.name)}">${esc(t.name)}</span>
     ${t.kind === 'audio' ? `<button class="icon-btn ${t.role === 'music' ? 'on' : ''}" data-th="music" title="Pista de música (baixa quando há fala)">${ICON.music}</button>` : ''}
     ${!timed(t) ? `<button class="icon-btn ${t.muted ? 'on' : ''}" data-th="mute" title="${t.muted ? 'Ligar som' : 'Silenciar pista'}">${t.muted ? ICON.mute : ICON.vol}</button>` : ''}
@@ -1069,7 +1234,7 @@ function renderTimeline() {
   placePlayhead();
 }
 function clipHTML(t, c) {
-  if (t.kind === 'fx') return `<div class="clip fx ${sel.has(c.id) ? 'sel' : ''} ${c.off ? 'off' : ''}" data-clip="${c.id}" style="left:${c.start * zoom}px;width:${Math.max(4, c.dur * zoom)}px" title="${esc(fxLabel(c.fx))}${c.off ? ' (desligado)' : ''}"><div class="eh l"></div><div class="cl">✦ ${esc(fxLabel(c.fx))}</div><div class="eh r"></div></div>`;
+  if (t.kind === 'fx') return `<div class="clip fx ${sel.has(c.id) ? 'sel' : ''} ${c.off ? 'off' : ''}" data-clip="${c.id}" style="left:${c.start * zoom}px;width:${Math.max(4, c.dur * zoom)}px" title="${esc(fxLabel(c.fx))}${c.off ? ' (desligado)' : ''}"><div class="eh l"></div><div class="cl">✦ ${esc(fxLabel(c.fx))}</div>${kfMarks(c)}<div class="eh r"></div></div>`;
   if (t.kind === 'text') return `<div class="clip text ${sel.has(c.id) ? 'sel' : ''}" data-clip="${c.id}" style="left:${c.start * zoom}px;width:${Math.max(4, c.dur * zoom)}px"><div class="eh l"></div><div class="cl">T · ${esc(c.text.split('\n')[0])}</div><div class="eh r"></div></div>`;
   const a = assetById(c.assetId); const sp = c.speed || 1;
   const w = Math.max(4, len(c) * zoom);
@@ -1083,8 +1248,9 @@ function clipHTML(t, c) {
     ${c.transition ? `<div class="trn" style="width:${Math.min(w, (c.transition.dur || 0.5) * zoom)}px"></div>` : ''}
     ${c.fadeIn ? `<div class="fdi" style="width:${Math.min(w, c.fadeIn * zoom)}px"></div>` : ''}${c.fadeOut ? `<div class="fdo" style="width:${Math.min(w, c.fadeOut * zoom)}px"></div>` : ''}
     <div class="eh l"></div><div class="cl">${esc(a?.name || '— em falta —')} ${tags.map(x => `<i>${x}</i>`).join('')}</div>
-    ${c.group ? `<span class="grp" style="background:hsl(${parseInt(c.group.slice(0, 6), 16) % 360} 70% 60%)"></span>` : ''}${c.locked ? '<span class="lk">🔒</span>' : ''}<div class="eh r"></div></div>`;
+    ${c.group ? `<span class="grp" style="background:hsl(${parseInt(c.group.slice(0, 6), 16) % 360} 70% 60%)"></span>` : ''}${c.locked ? '<span class="lk">🔒</span>' : ''}${kfMarks(c)}<div class="eh r"></div></div>`;
 }
+const kfMarks = c => kfTimes(c.keyframes).map(t => `<span class="kfm" style="left:${t * zoom}px" aria-hidden="true"></span>`).join('');
 function placePlayhead() { const ph = $('#ph', el); if (ph) ph.style.left = playhead * zoom + 'px'; }
 const zoomToSlider = z => Math.round(Math.log(z / 4) / Math.log(400 / 4) * 100);
 const sliderToZoom = v => 4 * Math.pow(100, v / 100);
@@ -1303,8 +1469,8 @@ function splitAt(t) {
       if (tr.locked || c.locked) continue;
       const e2 = tEnd(tr, c); if (t <= c.start + 0.02 || t >= e2 - 0.02) continue;
       const nc = structuredClone(c); nc.id = uid(); nc.start = t; nc.transition = null; nc.fadeIn = 0;
-      if (timed(tr)) { nc.dur = e2 - t; c.dur = t - c.start; }
-      else { const cut = c.in + (t - c.start) * (c.speed || 1); nc.in = cut; c.out = cut; c.fadeOut = 0; if (c.keyframes) nc.keyframes = null; }
+      if (timed(tr)) { nc.dur = e2 - t; c.dur = t - c.start; if (c.keyframes) [c.keyframes, nc.keyframes] = splitKeyframes(c.keyframes, t - c.start); }
+      else { const cut = c.in + (t - c.start) * (c.speed || 1); nc.in = cut; c.out = cut; c.fadeOut = 0; if (c.keyframes) [c.keyframes, nc.keyframes] = splitKeyframes(c.keyframes, t - c.start); }
       tr.clips.push(nc); n++;
     }
   });
@@ -1378,7 +1544,7 @@ function seek(t) {
   playhead = clamp(t, 0, Math.max(duration(), 0));
   if (playing) { playFrom = playhead; playStart = performance.now(); }
   $('.exact', el)?.remove(); $('.exact-badge', el)?.remove();
-  placePlayhead(); renderStage(); updateTC(); queueScope();
+  placePlayhead(); renderStage(); updateTC(); queueScope(); refreshKf();
   if (leftTab === 'script') renderScript.hl?.();
   // mantém o cursor visível
   const sc = $('#tlScroll', el); const x = playhead * zoom;
@@ -1423,12 +1589,7 @@ function stop() {
   for (const m of media.values()) m.pause?.();
 }
 
-function kfAt(kfs, t, def) {
-  if (!kfs?.length) return def; const k = [...kfs].sort((a, b) => a.t - b.t);
-  if (t <= k[0].t) return k[0].v; if (t >= k[k.length - 1].t) return k[k.length - 1].v;
-  for (let i = 0; i < k.length - 1; i++) if (t >= k[i].t && t <= k[i + 1].t) return k[i].v + (k[i + 1].v - k[i].v) * (t - k[i].t) / (k[i + 1].t - k[i].t);
-  return def;
-}
+const kfAt = kfValue;
 function getMedia(c, a, kind) {
   let m = media.get(c.id);
   const src = kind === 'image' ? `/api/assets/${a.id}/original` : `/api/assets/${a.id}/file`;
@@ -1512,7 +1673,7 @@ function renderStage(fromLoop) {
       let scale = kfAt(c.keyframes?.scale, lt, c.transform?.scale ?? 1), x = kfAt(c.keyframes?.x, lt, c.transform?.x || 0), y = kfAt(c.keyframes?.y, lt, c.transform?.y || 0);
       const fpv = c.follow?.points?.length ? pointAt(c.follow.points, t) : null; if (fpv) { x = fpv.x - 0.5; y = fpv.y - 0.5; }
       if (c.blur && kind === 'video') blurBoxes.push({ c, a, z, srcT: c.in + lt * sp });
-      let op = c.opacity ?? 1;
+      let op = kfAt(c.keyframes?.opacity, lt, c.opacity ?? 1);
       // transição de entrada deste clip, ou de saída (cauda) quando o seguinte entra com uma «both»
       const D = trOf(c);
       const S = D && lt < D.dur ? trStyle(D.id, lt / D.dur, 'in') : nx && t >= ce ? trStyle(nx.both ? nx.id : '', (t - ce) / nx.dur, 'out') : null;
@@ -1521,7 +1682,7 @@ function renderStage(fromLoop) {
       if (c.fadeIn && lt < c.fadeIn) op *= lt / c.fadeIn;
       if (c.fadeOut && ce - t < c.fadeOut) op *= Math.max(0, ce - t) / c.fadeOut;
       layer.style.opacity = op;
-      layer.style.transform = `translate(${x * sw}px, ${y * sh}px) scale(${scale * (S?.sx ?? 1)}, ${scale * (S?.sy ?? 1)}) rotate(${(c.transform?.rotation || 0) + AN.r}deg)`;
+      layer.style.transform = `translate(${x * sw}px, ${y * sh}px) scale(${scale * (S?.sx ?? 1)}, ${scale * (S?.sy ?? 1)}) rotate(${kfAt(c.keyframes?.rotation, lt, c.transform?.rotation || 0) + AN.r}deg)`;
       placeMedia(m, c, a);
       layer.style.mixBlendMode = { screen: 'screen', multiply: 'multiply', overlay: 'overlay', softlight: 'soft-light', lighten: 'lighten', darken: 'darken', addition: 'plus-lighter', difference: 'difference' }[c.blend] || '';
       applyMaskCSS(m, hasCrop(c.crop) ? null : c.mask); applyMaskCSS(layer, hasCrop(c.crop) ? c.mask : null);

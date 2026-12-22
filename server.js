@@ -11,6 +11,7 @@ import { ffmpeg, thumbnail, filmstrip, waveform, kindOf } from './lib/ff.js';
 import { buildComposition, projectDuration, timelineWords, clipEnd } from './lib/compose.js';
 import { transcribe, modelPath, subtitleCues, toSRT, toVTT, parseSRT, findFillers, findSilences, findRetakes } from './lib/transcribe.js';
 import { findMoments, ollamaModel, askLLM } from './lib/autoclip.js';
+import { ruleIntents, validateActions, catalogText } from './public/js/shared/assistant.js';
 import { trackAsset } from './lib/reframe.js';
 import { convertOne, joinFiles, presetList, PRESETS, cannotConvert, saveCopy } from './lib/convert.js';
 import { toXmeml } from './lib/xml.js';
@@ -442,7 +443,7 @@ runners.storyvideo = async (job, { signal, progress }) => {
 
 // Motion design: de um pedido, de um site ou da pasta de um projeto → guião de cenas animadas → projeto montado
 runners.motionvideo = async (job, { signal, progress }) => {
-  const { prompt = '', url, folder, seconds = 30, aspect = '16:9', style, voice, narration = true, musicId, brandId, storyboard, useAI = true } = job.params;
+  const { prompt = '', url, folder, seconds = 30, aspect = '16:9', style, voice, narration = true, musicId, brandId, storyboard, useAI = true, aiImages = false } = job.params;
   const stop = () => { if (signal.aborted) throw Object.assign(new Error('Cancelado'), { cancelled: true }); };
   const dims = { '9:16': [1080, 1920], '1:1': [1080, 1080], '16:9': [1920, 1080], '4:5': [1080, 1350] }[aspect] || [1920, 1080];
   let facts = null; const notes = [];
@@ -461,6 +462,22 @@ runners.motionvideo = async (job, { signal, progress }) => {
     if (facts.logo) { try { facts.logoId = (await importFile(facts.logo, { linked: true, source: 'project' })).id; } catch { } }
   }
   stop(); progress(0.08);
+  // 1b) imagens geradas localmente (só ComfyUI, neste Mac ou na rede; nunca serviços pagos) quando o pedido não traz imagens
+  if (aiImages && !storyboard && !(facts?.imageIds?.length > 1)) {
+    const cs = await comfyStatus(state.settings.comfyUrl);
+    if (!cs.reachable || !cs.checkpoints.length) notes.push('Imagens por IA: o ComfyUI não está disponível (ou não tem modelos); o vídeo foi feito sem elas.');
+    else {
+      const subject = [prompt, facts?.name, facts?.tagline].filter(Boolean).join('. ').slice(0, 300) || 'produto moderno';
+      const shots = ['imagem principal, fotografia de produto, luz de estúdio', 'pormenor em grande plano, profundidade de campo', 'pessoa a usar no dia a dia, ambiente real'];
+      const ids = [];
+      for (const [k, look] of shots.entries()) {
+        stop();
+        try { const g = await runVideoGen({ provider: 'comfy', workflowId: 'default-image', prompt: `${subject}. ${look}. Sem texto nem letras na imagem.`, ratio: aspect }, { signal, progress: x => progress(0.08 + 0.06 * (k + (x || 0)) / shots.length) }); if (g?.assetId) ids.push(g.assetId); }
+        catch (e) { if (signal.aborted) throw e; notes.push(`Imagem ${k + 1}: ${e.message}`); }
+      }
+      if (ids.length) { facts = facts || { kind: 'prompt', name: '', tagline: '', description: '', features: [], numbers: [], cta: '' }; facts.imageIds = [...(facts.imageIds || []), ...ids]; facts.generated = true; }
+    }
+  }
   // 2) guião (vem pronto, de um agente, ou é escrito aqui)
   const sb = storyboard ? { ...validateStoryboard(storyboard), engine: 'pedido' } : await planStoryboard({ prompt, facts, seconds, narration: narration && !!voice, useAI });
   if (!sb.scenes.length) throw new Error('O guião não tem cenas');
@@ -1169,6 +1186,27 @@ route('GET', '/api/ai/status', async () => ({ ...(await generatorStatus()), comf
 route('POST', '/api/ai/image', async req => { const b = await readJson(req); if (!String(b.prompt || '').trim()) return [400, { error: 'Descreve a imagem' }]; return addJob('imagegen', `Gerar imagem · ${b.prompt.slice(0, 30)}`, {}, b); });
 route('POST', '/api/ai/describe', async req => { const b = await readJson(req); return addJob('describe', 'Descrever biblioteca (IA visual)', {}, b); });
 route('GET', '/api/ai/broll', async req => { const q = new URL(req.url, 'http://x').searchParams.get('q') || ''; if (!q.trim()) return []; return (await searchBroll(q, { k: 12 })).map(({ a, score }) => ({ ...pubAsset(a), score: Math.round(score * 100) / 100 })); });
+// Assistente de edição: o modelo local escolhe ações do catálogo; sem modelo (ou se falhar), as regras em português.
+route('POST', '/api/assistant', async req => {
+  const b = await readJson(req); const msg = String(b.message || '').trim().slice(0, 1200);
+  if (!msg) return [400, { error: 'Escreve o que queres fazer' }];
+  const rules = ruleIntents(msg);
+  const model = b.useAI === false ? null : await ollamaModel(state.settings.llmModel).catch(() => null);
+  if (!model) return { engine: 'regras', reply: rules.length ? 'Fiz isto com as regras locais (o Ollama não está ativo).' : 'Sem o Ollama ativo só percebo pedidos simples, como «põe legendas», «transições suaves», «efeito chuva» ou «formato vertical».', actions: rules };
+  const system = `És o assistente de edição do Nulls, um editor de vídeo. Escreve em português de Portugal (nunca do Brasil: «ecrã», «utilizador», «guardar»).
+Recebes o estado do projeto e um pedido. Escolhe ações SÓ deste catálogo e devolve JSON {"reply":"frase curta a dizer o que vais fazer","actions":[{"op":"…",…}]}.
+Não inventes ficheiros, músicas ou clips que não existem. Se o pedido não se faz com o catálogo, devolve "actions":[] e explica em "reply" o que o utilizador pode fazer à mão.
+Tempos em segundos. Catálogo:
+${catalogText()}`;
+  const user = `${String(b.summary || '').slice(0, 4000)}\n\nHistórico recente:\n${(Array.isArray(b.history) ? b.history.slice(-6) : []).map(h => `${h.role === 'user' ? 'Utilizador' : 'Assistente'}: ${String(h.text || '').slice(0, 300)}`).join('\n')}\n\nPedido: ${msg}`;
+  try {
+    const r = await askLLM(model, system, user, { timeout: 90000 });
+    const actions = validateActions(r?.actions);
+    return { engine: model, reply: String(r?.reply || '').slice(0, 600) || (actions.length ? 'Feito.' : 'Não encontrei uma ação para isso.'), actions: actions.length ? actions : rules };
+  } catch (e) {
+    return { engine: 'regras', reply: `O modelo local falhou (${String(e.message || e).slice(0, 80)}); usei as regras.`, actions: rules };
+  }
+});
 route('POST', '/api/ai/story', async req => { const b = await readJson(req); if (!String(b.prompt || '').trim()) return [400, { error: 'Escreve o tema do vídeo' }]; return addJob('storyvideo', `Vídeo a partir de texto · ${b.prompt.slice(0, 30)}`, {}, b); });
 route('POST', '/api/ai/motion', async req => {
   const b = await readJson(req);

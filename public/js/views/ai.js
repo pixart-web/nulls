@@ -18,6 +18,7 @@ export async function mount(el) {
         <div class="grid3"><label class="field"><span>Narração</span><select id="moV"><option value="">Sem narração</option></select></label>
         <label class="field"><span>Música (opcional)</span><select id="moM"><option value="">Sem música</option>${store.assets.filter(a => a.kind === 'audio').map(a => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></label>
         <label class="field"><span>Marca</span><select id="moB"><option value="">Nenhuma</option></select></label></div>
+        <label class="check" id="moGenRow" hidden><input type="checkbox" id="moGen"> <span>Gerar imagens com IA para as cenas (ComfyUI, local; demora alguns minutos)</span></label>
         <div class="row"><button class="btn primary" id="moGo">Criar vídeo</button><span class="muted" id="moState"></span></div></div>
       <div class="panel-box"><h2 class="sec">Vídeo a partir de um texto</h2>
         <p class="muted" style="margin:0">A IA escreve o guião em cenas, grava a narração, escolhe para cada cena o melhor vídeo ou imagem da tua biblioteca (ou gera uma imagem, se houver gerador), anima, legenda e monta um projeto editável.</p>
@@ -100,9 +101,10 @@ export async function mount(el) {
   loadBrands().then(bs => { $('#moB', el).innerHTML = '<option value="">Nenhuma</option>' + bs.map(b => `<option value="${b.id}">${esc(b.name)}</option>`).join(''); }).catch(() => { });
   $('#moSrc', el).onclick = e => { const b = e.target.closest('[data-s]'); if (!b) return; moSrc = b.dataset.s; $$('#moSrc button', el).forEach(x => x.classList.toggle('on', x === b)); $$('#moBox [data-src]', el).forEach(x => { x.hidden = !x.dataset.src.split(' ').includes(moSrc); }); };
   if ($('#moFp', el)) $('#moFp', el).onclick = async () => { const d = await window.nulls.pickFolder(); if (d) $('#moF', el).value = d; };
-  api('/api/scenes').then(c => { if (!c.available) { $('#moGo', el).disabled = true; $('#moState', el).textContent = 'Precisa da app Nulls (as cenas são desenhadas pelo Chromium da app).'; } }).catch(() => { });
+  api('/api/ai/status').then(s => { if (s.comfy?.reachable && s.comfy.checkpoints?.length) $('#moGenRow', el).hidden = false; }).catch(() => { });
+    api('/api/scenes').then(c => { if (!c.available) { $('#moGo', el).disabled = true; $('#moState', el).textContent = 'Precisa da app Nulls (as cenas são desenhadas pelo Chromium da app).'; } }).catch(() => { });
   $('#moGo', el).onclick = async () => {
-    const body = { seconds: Number($('#moD', el).value), aspect: $('#moA', el).value, style: $('#moS', el).value || undefined, voice: $('#moV', el).value || undefined, musicId: $('#moM', el).value || undefined, brandId: $('#moB', el).value || undefined };
+    const body = { aiImages: !!$('#moGen', el)?.checked && !$('#moGenRow', el).hidden, seconds: Number($('#moD', el).value), aspect: $('#moA', el).value, style: $('#moS', el).value || undefined, voice: $('#moV', el).value || undefined, musicId: $('#moM', el).value || undefined, brandId: $('#moB', el).value || undefined };
     if (moSrc === 'prompt') { body.prompt = $('#moP', el).value.trim(); if (!body.prompt) return toast('Escreve o tema do vídeo.', true); }
     else {
       body.prompt = $('#moI', el).value.trim();

@@ -120,3 +120,12 @@ test('pedidos inválidos', async () => {
   await assert.rejects(api('/api/ai/motion', { url: 'file:///etc/passwd' }), /http/);
   await assert.rejects(api('/api/ai/motion', { folder: '/nao/existe' }), /Pasta/);
 });
+
+test('pedido livre com imagens geradas: vão para a grelha, não para o ecrã de produto', async () => {
+  const { planStoryboard } = await import('../lib/motion.js');
+  const sb = await planStoryboard({ prompt: 'Nova padaria. Pão quente todos os dias. Entregas ao domicílio.', facts: { kind: 'prompt', name: '', tagline: '', description: '', features: [], numbers: [], cta: '', imageIds: ['aaaaaaaaaaaa', 'bbbbbbbbbbbb'], generated: true }, useAI: false });
+  const grid = sb.scenes.find(s => s.template === 'grid');
+  assert.ok(grid, sb.scenes.map(s => s.template).join(','));
+  assert.deepEqual(grid.values.images, ['aaaaaaaaaaaa', 'bbbbbbbbbbbb']);
+  assert.ok(!sb.scenes.some(s => s.template === 'device'));
+});
